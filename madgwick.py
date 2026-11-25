@@ -50,7 +50,7 @@ class Quaternion:
         )
 
     def __neg__(self):
-        return Quaternion(-self.w, (-_ for _ in self.v))
+        return Quaternion(-self.w, (-c for c in self.v))
 
     def __sub__(self, other):
         if not isinstance(other, Quaternion):
@@ -63,16 +63,17 @@ class Quaternion:
         if not isinstance(other, (int, float)):
             return NotImplemented
         return Quaternion(
-            self.w / other, (_ / other for _ in self.v)
+            self.w / other, (c / other for c in self.v)
         )
 
     @property
     def conjugate(self):
-        return Quaternion(self.w, (-_ for _ in self.v))
+        return Quaternion(self.w, (-c for c in self.v))
 
     @property
     def norm_squared(self):
-        return (self.w ** 2) + sum(_ ** 2 for _ in self.v)
+        c = (self.w, *self.v)
+        return math.sumprod(c, c)
 
     @property
     def norm(self):
