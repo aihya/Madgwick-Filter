@@ -138,46 +138,44 @@ class Madgwick:
         # Replace the object (never edit the old one in place) and keep it a unit quaternion
         self._quaternion = value.normalize()
 
-    def gravity_error(self, sample:tuple):
+    def gravity_directions(self, sample:tuple):
+        """Return (predicted, measured) gravity direction, both in the sensor frame."""
         if sample is None:
-            return
+            return None, None
+        measured = Quaternion(0.0, sample, normalize=True)
 
-        n = math.sqrt(sum(_ ** 2 for _ in sample))
-        if n == 0:
-            return
+        # Earth-frame reference: gravity is fixed, so no folding is needed (Madgwick eq. 23-25)
+        predicted = self.quaternion.unsandwich(self.GRAVITY)
+        return predicted, measured
 
-        a_norm = Quaternion(0, (_ / n for _ in sample))
-        d_norm = Quaternion(0, (0, 0, 1))
-        estimate = self.quaternion.conjugate * d_norm * self.quaternion
-
-        return estimate - a_norm
-
-    def magnetic_error(self, sample:tuple):
+    def magnetic_directions(self, sample:tuple):
+        """Return (predicted, measured) magnetic field direction, both in the sensor frame."""
         if sample is None:
-            return
+            return None, None
+        measured = Quaternion(0.0, sample, normalize=True)
 
-        n = math.sqrt(sum(_ ** 2 for _ in sample))
-        if n == 0:
-            return
+        # Earth-frame reference field: the measurement rotated into the Earth frame,
+        # with its horizontal part folded onto the x axis (Madgwick eq. 45-46)
+        h = self.quaternion.sandwich(measured)
+        b = Quaternion(0.0, (math.hypot(h.x, h.y), 0.0, h.z))
 
-        m_norm = Quaternion(0, (_ / n for _ in sample))
-        h = self.quaternion.sandwich(m_norm)
-        b = Quaternion(0, (math.sqrt(h.x ** 2 + h.y ** 2), 0.0, h.z))
+        predicted = self.quaternion.unsandwich(b)
+        return predicted, measured
 
-        estimate = self.quaternion.conjugate * b * self.quaternion
-        return estimate - m_norm
-
-    def approximate(self, G:tuple = None, A:tuple = None, M:tuple = None, dt:float = 0.01):
+    def approximate(self, Gyro:tuple = None, Accel:tuple = None, Mag:tuple = None, dt:float = 0.01):
         # dt: time between samples in seconds. 0.01 (100 Hz) is a placeholder
         # until load_data.py works out the real sampling rate.
 
         # Predict with gyroscope reading #####################
         # q_gyro is the rate of change of the estimate (q̇), not a rotation:
         # it is integrated over dt below, never normalized on its own
-        q_gyro = (1/2) * self.quaternion * Quaternion(0, tuple(G))
+        q_gyro = (1/2) * self.quaternion * Quaternion(0, tuple(Gyro))
 
-        grv_error = self.gravity_error(A)
-        mag_error = self.magnetic_error(M)
+        grv_est, a_norm = self.gravity_directions(Accel)
+        mag_est, m_norm = self.magnetic_directions(Mag)
+
+        grv_err = grv_est - a_norm
+        mag_err = mag_est - m_norm
 
         # A missing reading must not stop the update:
         #   grv_error is None -> no correction this sample, use the gyro prediction alone
@@ -190,6 +188,6 @@ class Madgwick:
         # 3. Gradient of F = Transposed Jacobian of Fg + Transposed Jacobian of Fb
 
         # Fuse
-        if grv_error is None:
+        if grv_err is None:
             # Gyroscope only: integrate q <- q + q̇·dt (the setter normalizes the result)
             self.quaternion = self.quaternion + q_gyro * dt
