@@ -2,13 +2,17 @@ import math
 
 class Quaternion:
     
-    def __init__(self, w = 0.0, v:tuple = (0.0, 0.0, 0.0)):
+    def __init__(self, w = 0.0, v:tuple = (0.0, 0.0, 0.0), normalize=False):
         # 'v' is a read-only property (below), built from x, y, z: don't assign it here
         self.w = float(w)
         v = tuple(v)  # a generator can only be read once: collect it before checking the length
         if len(v) != 3:
             raise ValueError(f"v must have exactly 3 components, got {len(v)}")
         self.x, self.y, self.z = (float(c) for c in v)
+        if normalize == True:
+            n = math.sqrt((self.w ** 2) + sum(_ ** 2 for _ in self.v))
+            self.x, self.y, self.z = (_ / n for _ in self.v)
+            self.w = self.w / n
 
     @property
     def v(self):
