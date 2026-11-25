@@ -95,16 +95,31 @@ class Quaternion:
         return cls(cos, (sin * _ for _ in axis_norm))
 
     def normalize(self):
+        n = self.norm
+        if n == 0:
+            raise ZeroDivisionError
         return self / self.norm
 
     def sandwich(self, other:Quaternion):
+        """q ⊗ x ⊗ q*: rotate x from the sensor frame to the Earth frame."""
         if not isinstance(other, Quaternion):
             raise TypeError(
                 f"sandwich expects a Quaternion, got {type(other).__name__}"
             )
         return self * other * self.conjugate
 
+    def unsandwich(self, other:Quaternion):
+        """q* ⊗ x ⊗ q: rotate x from the Earth frame to the sensor frame."""
+        if not isinstance(other, Quaternion):
+            raise TypeError(
+                f"unsandwich expects a Quaternion, got {type(other).__name__}"
+            )
+        return self.conjugate * other * self
+
 class Madgwick:
+
+    # Earth-frame reference direction of gravity (always pointing down)
+    GRAVITY = Quaternion(0.0, (0.0, 0.0, 1.0))
 
     def __init__(self):
         self._quaternion = Quaternion(1, (0, 0, 0))
