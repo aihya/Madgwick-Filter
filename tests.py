@@ -468,75 +468,87 @@ def filter_at(q):
     return f
 
 
-class TestGravityError(QuaternionTestCase):
-    """f_g = q* ⊗ (0, 0, 0, 1) ⊗ q − (0, â): predicted minus measured "up"."""
+def error_of(directions):
+    """f_g or f_b: predicted minus measured, from a (predicted, measured) pair."""
+    predicted, measured = directions
+    return predicted - measured
 
-    def test_missing_reading_returns_none(self):
-        self.assertIsNone(Madgwick().gravity_error(None))
 
-    def test_all_zero_reading_returns_none(self):
-        self.assertIsNone(Madgwick().gravity_error((0, 0, 0)))
+class TestGravityDirections(QuaternionTestCase):
+    """gravity_directions returns (q* ⊗ (0, 0, 0, 1) ⊗ q, (0, â)): predicted and measured "up".
+
+    Most checks look at f_g, their difference.
+    """
+
+    def test_missing_reading_returns_nones(self):
+        self.assertEqual(Madgwick().gravity_directions(None), (None, None))
+
+    def test_all_zero_reading_returns_nones(self):
+        self.assertEqual(Madgwick().gravity_directions((0, 0, 0)), (None, None))
 
     def test_level_and_still_gives_no_error(self):
-        error = Madgwick().gravity_error((0, 0, GRAVITY))
+        error = error_of(Madgwick().gravity_directions((0, 0, GRAVITY)))
         self.assertQuatAlmostEqual(error, (0, 0, 0, 0))
 
     def test_known_error_for_a_20_degree_roll(self):
         # The estimate is level, but the sensor is rolled 20° about x.
         s, c = math.sin(math.radians(20)), math.cos(math.radians(20))
-        error = Madgwick().gravity_error((0, GRAVITY * s, GRAVITY * c))
+        error = error_of(Madgwick().gravity_directions((0, GRAVITY * s, GRAVITY * c)))
         self.assertQuatAlmostEqual(error, (0, 0, -s, 1 - c))  # (0, 0, −0.342, 0.060)
 
     def test_size_of_the_reading_does_not_matter(self):
         f = filter_at(ORIENTATIONS["50° about a tilted axis"])
         reading = (0.3, -1.2, 9.5)
-        expected = f.gravity_error(reading)
+        expected = error_of(f.gravity_directions(reading))
         for scale in (0.01, 100):
             with self.subTest(scale=scale):
                 scaled = tuple(scale * a for a in reading)
-                self.assertQuatAlmostEqual(f.gravity_error(scaled), expected)
+                self.assertQuatAlmostEqual(error_of(f.gravity_directions(scaled)), expected)
 
     def test_correct_estimate_gives_no_error(self):
         for name, q in ORIENTATIONS.items():
             with self.subTest(name):
                 reading = tuple(GRAVITY * a for a in body_frame(q, (0, 0, 1)))
-                self.assertQuatAlmostEqual(filter_at(q).gravity_error(reading),
+                self.assertQuatAlmostEqual(error_of(filter_at(q).gravity_directions(reading)),
                                            (0, 0, 0, 0))
 
     def test_does_not_change_the_estimate(self):
         f = filter_at(about_axis((0, 1, 0), 30))
         before = components(f.quaternion)
-        f.gravity_error((1, 2, 3))
+        f.gravity_directions((1, 2, 3))
         self.assertEqual(components(f.quaternion), before)
 
 
-class TestMagneticError(QuaternionTestCase):
-    """f_b = q* ⊗ (0, b) ⊗ q − (0, m̂), with h = q ⊗ (0, m̂) ⊗ q* and
-    b = (√(hx² + hy²), 0, hz)."""
+class TestMagneticDirections(QuaternionTestCase):
+    """magnetic_directions returns (q* ⊗ (0, b) ⊗ q, (0, m̂)): predicted and measured field,
+    with h = q ⊗ (0, m̂) ⊗ q* and b = (√(hx² + hy²), 0, hz).
 
-    def test_missing_reading_returns_none(self):
-        self.assertIsNone(Madgwick().magnetic_error(None))
+    Most checks look at f_b, their difference.
+    """
 
-    def test_all_zero_reading_returns_none(self):
-        self.assertIsNone(Madgwick().magnetic_error((0, 0, 0)))
+    def test_missing_reading_returns_nones(self):
+        self.assertEqual(Madgwick().magnetic_directions(None), (None, None))
+
+    def test_all_zero_reading_returns_nones(self):
+        self.assertEqual(Madgwick().magnetic_directions((0, 0, 0)), (None, None))
 
     def test_facing_north_gives_no_error(self):
-        self.assertQuatAlmostEqual(Madgwick().magnetic_error(FIELD), (0, 0, 0, 0))
+        self.assertQuatAlmostEqual(error_of(Madgwick().magnetic_directions(FIELD)), (0, 0, 0, 0))
 
     def test_known_error_for_a_90_degree_heading_mistake(self):
         # The estimate faces north, but the sensor sees north along its y axis.
         # b keeps the reading's dip, so the error has no vertical part.
-        error = Madgwick().magnetic_error((0, 0.6, -0.8))
+        error = error_of(Madgwick().magnetic_directions((0, 0.6, -0.8)))
         self.assertQuatAlmostEqual(error, (0, 0.6, -0.6, 0))
 
     def test_size_of_the_reading_does_not_matter(self):
         f = filter_at(ORIENTATIONS["50° about a tilted axis"])
         reading = (0.2, 0.5, -0.4)
-        expected = f.magnetic_error(reading)
+        expected = error_of(f.magnetic_directions(reading))
         for scale in (0.01, 50):  # gauss or microtesla, it shouldn't matter
             with self.subTest(scale=scale):
                 scaled = tuple(scale * m for m in reading)
-                self.assertQuatAlmostEqual(f.magnetic_error(scaled), expected)
+                self.assertQuatAlmostEqual(error_of(f.magnetic_directions(scaled)), expected)
 
     def test_correct_estimate_gives_no_error_whatever_the_dip(self):
         # b is rebuilt from every reading, so the local dip angle doesn't matter:
@@ -545,12 +557,12 @@ class TestMagneticError(QuaternionTestCase):
             for name, q in ORIENTATIONS.items():
                 with self.subTest(field=field, orientation=name):
                     reading = body_frame(q, field)
-                    self.assertQuatAlmostEqual(filter_at(q).magnetic_error(reading), (0, 0, 0, 0))
+                    self.assertQuatAlmostEqual(error_of(filter_at(q).magnetic_directions(reading)), (0, 0, 0, 0))
 
     def test_does_not_change_the_estimate(self):
         f = filter_at(about_axis((0, 1, 0), 30))
         before = components(f.quaternion)
-        f.magnetic_error((1, 2, 3))
+        f.magnetic_directions((1, 2, 3))
         self.assertEqual(components(f.quaternion), before)
 
 
