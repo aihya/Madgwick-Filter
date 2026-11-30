@@ -574,7 +574,7 @@ class TestApproximateWithoutAccelerometer(QuaternionTestCase):
 
     def test_no_rotation_keeps_the_estimate(self):
         f = Madgwick()
-        f.approximate(G=(0, 0, 0), A=None)
+        f.approximate(Gyro=(0, 0, 0), Accel=None)
         self.assertQuatAlmostEqual(f.quaternion, (1, 0, 0, 0))
 
     def test_magnetometer_is_ignored(self):
@@ -582,22 +582,211 @@ class TestApproximateWithoutAccelerometer(QuaternionTestCase):
         # accelerometer there must be no correction at all, even though this
         # magnetometer reading disagrees with the estimate's heading.
         f = Madgwick()
-        f.approximate(G=(0, 0, 0), A=None, M=(0, 0.6, -0.8))
+        f.approximate(Gyro=(0, 0, 0), Accel=None, Mag=(0, 0.6, -0.8))
         self.assertQuatAlmostEqual(f.quaternion, (1, 0, 0, 0))
 
     def test_estimate_stays_a_unit_quaternion(self):
         f = Madgwick()
         for _ in range(100):
-            f.approximate(G=(0.3, -0.2, 0.5), A=None)
+            f.approximate(Gyro=(0.3, -0.2, 0.5), Accel=None)
         self.assertAlmostEqual(f.quaternion.norm, 1.0, places=12)
 
     def test_turning_about_z_only_changes_the_heading(self):
         f = Madgwick()
-        f.approximate(G=(0, 0, 1), A=None)
+        f.approximate(Gyro=(0, 0, 1), Accel=None)
         w, x, y, z = components(f.quaternion)
         self.assertAlmostEqual(x, 0, places=12)
         self.assertAlmostEqual(y, 0, places=12)
         self.assertGreater(z, 0)
+
+
+# ---------------------------------------------------------------------------
+# Magnetometer calibration
+# ---------------------------------------------------------------------------
+
+def sphere_directions(n=600):
+    """n unit vectors spread evenly over the sphere (Fibonacci lattice)."""
+    golden = math.pi * (3 - math.sqrt(5))
+    out = []
+    for i in range(n):
+        z = 1 - 2 * (i + 0.5) / n
+        r = math.sqrt(1 - z * z)
+        out.append((r * math.cos(golden * i), r * math.sin(golden * i), z))
+    return out
+
+
+# A distorted magnetometer: soft iron SOFT (symmetric) and hard iron HARD, in a 32 µT field
+FIELD_UT = 32.0
+SOFT = ((1.10, 0.05, 0.00), (0.05, 0.92, 0.03), (0.00, 0.03, 1.00))
+HARD = (5.0, -3.0, 2.0)
+
+
+def distorted(u):
+    true = [FIELD_UT * c for c in u]
+    return tuple(sum(SOFT[r][k] * true[k] for k in range(3)) + HARD[r] for r in range(3))
+
+
+class TestMagCalibration(QuaternionTestCase):
+    """calibration.fit() maps an ellipsoid of readings back onto a sphere."""
+
+    def setUp(self):
+        import calibration
+        self.calibration = calibration
+        self.directions = sphere_directions()
+        self.readings = [distorted(u) for u in self.directions]
+
+    def assertRecovers(self, cal):
+        self.assertVecAlmostEqual(cal.offset, HARD, tol=1e-6)
+        strengths = [math.hypot(*cal.apply(r)) for r in self.readings]
+        for s in strengths:
+            self.assertAlmostEqual(s, cal.field_strength, places=6)
+        # With a symmetric soft-iron matrix, the calibrated reading points the true way
+        for u, r in zip(self.directions, self.readings):
+            c = cal.apply(r)
+            n = math.hypot(*c)
+            self.assertVecAlmostEqual([x / n for x in c], u, tol=1e-6)
+
+    def test_recovers_offset_and_shape(self):
+        self.assertRecovers(self.calibration.fit(self.readings))
+
+    def test_disturbed_readings_are_left_out(self):
+        # A magnet passing close by: readings three times too strong
+        disturbed = [tuple(3 * c for c in distorted(u)) for u in self.directions[::10]]
+        self.assertRecovers(self.calibration.fit(self.readings + disturbed))
+
+    def test_dropouts_are_ignored(self):
+        self.assertRecovers(self.calibration.fit(self.readings + [(0, 0, 0)] * 20))
+
+    def test_too_few_readings_raise(self):
+        with self.assertRaises(ValueError):
+            self.calibration.fit(self.readings[:5])
+
+    def test_readings_from_one_plane_raise(self):
+        # Turning only about z: the readings never leave the x-y plane
+        flat = [(FIELD_UT * math.cos(a / 10), FIELD_UT * math.sin(a / 10), 0.0) for a in range(100)]
+        with self.assertRaises(ValueError):
+            self.calibration.fit(flat)
+
+    def test_default_calibration_changes_nothing(self):
+        cal = self.calibration.MagCalibration()
+        self.assertEqual(cal.apply((1.5, -2.0, 3.0)), (1.5, -2.0, 3.0))
+        self.assertFalse(cal.is_disturbed((100.0, 0.0, 0.0), 0.15))
+
+    def test_is_disturbed_uses_the_tolerance(self):
+        cal = self.calibration.MagCalibration(field_strength=30.0)
+        self.assertFalse(cal.is_disturbed((0.0, 0.0, 34.0), 0.15))  # 13% strong
+        self.assertTrue(cal.is_disturbed((0.0, 0.0, 35.0), 0.15))   # 17% strong
+        self.assertTrue(cal.is_disturbed((0.0, 25.0, 0.0), 0.15))   # 17% weak
+
+
+class TestMadgwickWithMagCalibration(QuaternionTestCase):
+    """The filter applies the calibration to every magnetometer reading."""
+
+    def setUp(self):
+        import calibration
+        # Hard iron only: subtract (10, 0, 0); the Earth's field here is 1 unit strong
+        self.cal = calibration.MagCalibration(offset=(10.0, 0.0, 0.0), field_strength=1.0)
+
+    def test_reading_is_calibrated_before_use(self):
+        f = Madgwick(mag_calibration=self.cal)
+        _, measured = f.magnetic_directions((10.6, 0.0, -0.8))
+        self.assertQuatAlmostEqual(measured, (0, 0.6, 0, -0.8))
+
+    def test_calibrated_reading_gives_no_error_facing_north(self):
+        f = Madgwick(mag_calibration=self.cal)
+        self.assertQuatAlmostEqual(error_of(f.magnetic_directions((10.6, 0.0, -0.8))), (0, 0, 0, 0))
+
+    def test_disturbed_reading_is_skipped(self):
+        f = Madgwick(mag_calibration=self.cal, mag_tolerance=0.15)
+        self.assertEqual(f.magnetic_directions((12.0, 0.0, 0.0)), (None, None))  # 2 units: twice the field
+
+    def test_without_a_tolerance_nothing_is_skipped(self):
+        f = Madgwick(mag_calibration=self.cal)
+        _, measured = f.magnetic_directions((12.0, 0.0, 0.0))
+        self.assertIsNotNone(measured)
+
+    def test_dropout_stays_a_dropout(self):
+        # (0, 0, 0) calibrated would be (-10, 0, 0): it must still count as missing
+        f = Madgwick(mag_calibration=self.cal)
+        self.assertEqual(f.magnetic_directions((0, 0, 0)), (None, None))
+
+
+class TestGyroBiasCompensation(QuaternionTestCase):
+    """With zeta > 0 the filter learns a constant gyroscope bias (Madgwick eq. 47-49)."""
+
+    BIAS = (0.02, -0.015, 0.01)                   # rad/s, about 1.1, -0.9, 0.6 °/s
+    LEVEL = (0.0, 0.0, 9.81)                      # accelerometer, sensor lying flat
+    NORTH = (0.6 * 32, 0.0, -0.8 * 32)            # magnetometer, sensor facing north
+
+    def run_still(self, f, seconds=120, dt=0.01):
+        # The sensor never moves: everything the gyroscope reads is bias
+        for _ in range(int(seconds / dt)):
+            f.approximate(self.BIAS, self.LEVEL, self.NORTH, dt)
+        return f
+
+    def test_off_by_default(self):
+        f = self.run_still(Madgwick(beta=0.04), seconds=5)
+        self.assertEqual(f.gyro_bias, (0.0, 0.0, 0.0))
+
+    def test_learns_a_constant_bias(self):
+        f = self.run_still(Madgwick(beta=0.04, zeta=0.01))
+        self.assertVecAlmostEqual(f.gyro_bias, self.BIAS, tol=1e-3)
+
+    def test_estimate_stays_put_once_the_bias_is_learned(self):
+        f = self.run_still(Madgwick(beta=0.04, zeta=0.01))
+        angle = math.degrees(2 * math.acos(min(1.0, abs(f.quaternion.w))))
+        self.assertLess(angle, 0.1)
+
+    def test_bias_is_removed_even_without_a_correction(self):
+        # No accelerometer: the bias isn't updated, but the known bias is still subtracted
+        f = Madgwick(zeta=0.01)
+        f.gyro_bias = self.BIAS
+        for _ in range(100):
+            f.approximate(self.BIAS, None, None, 0.01)
+        self.assertQuatAlmostEqual(f.quaternion, (1, 0, 0, 0))
+        self.assertEqual(f.gyro_bias, self.BIAS)
+
+
+class TestRestOnlyBiasUpdate(QuaternionTestCase):
+    """With rest_gyro / rest_accel set, the bias only changes while the sensor is at rest."""
+
+    BIAS = TestGyroBiasCompensation.BIAS
+    LEVEL = TestGyroBiasCompensation.LEVEL
+    NORTH = TestGyroBiasCompensation.NORTH
+
+    def rest_filter(self):
+        return Madgwick(beta=0.04, zeta=0.01, rest_gyro=math.radians(10), rest_accel=0.5)
+
+    def test_learns_the_bias_at_rest(self):
+        f = self.rest_filter()
+        for _ in range(12000):  # two minutes still: the bias (about 1.5 °/s) is under the 10 °/s limit
+            f.approximate(self.BIAS, self.LEVEL, self.NORTH, 0.01)
+        self.assertVecAlmostEqual(f.gyro_bias, self.BIAS, tol=1e-3)
+
+    def test_no_update_while_turning(self):
+        f = self.rest_filter()
+        f.quaternion = about_axis((1, 0, 0), 20)  # tilted, so there is something to correct
+        for _ in range(200):
+            f.approximate((0.0, 0.0, 1.0), self.LEVEL, self.NORTH, 0.01)  # 57 °/s
+        self.assertEqual(f.gyro_bias, (0.0, 0.0, 0.0))
+
+    def test_no_update_while_accelerating(self):
+        f = self.rest_filter()
+        f.quaternion = about_axis((1, 0, 0), 20)
+        for _ in range(200):
+            f.approximate(self.BIAS, (0.0, 0.0, 15.0), self.NORTH, 0.01)  # 1.5 g: not at rest
+        self.assertEqual(f.gyro_bias, (0.0, 0.0, 0.0))
+
+    def test_rest_is_judged_after_removing_the_known_bias(self):
+        # A large known bias alone shouldn't make a still sensor look like it's turning
+        f = self.rest_filter()
+        f.gyro_bias = (0.3, 0.0, 0.0)  # 17 °/s
+        self.assertTrue(f.at_rest((0.3, 0.0, 0.0), self.LEVEL))
+        self.assertFalse(f.at_rest((0.0, 0.0, 0.0), self.LEVEL))
+
+    def test_without_limits_every_sample_counts(self):
+        f = Madgwick(zeta=0.01)
+        self.assertTrue(f.at_rest((5.0, 5.0, 5.0), (0.0, 0.0, 30.0)))
 
 
 if __name__ == "__main__":
