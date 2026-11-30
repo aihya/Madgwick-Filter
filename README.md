@@ -1,10 +1,10 @@
 # Madgwick Filter
 
-A from-scratch Python implementation of the **Madgwick orientation filter**. It estimates a sensor's 3D orientation, as a quaternion, from a gyroscope and an accelerometer (IMU, 6-axis), optionally with a magnetometer (MARG, 9-axis). Everything is built by hand, quaternion algebra included, and checked against reference orientations from real recordings.
+A from-scratch Python implementation of the **Madgwick orientation filter**. It estimates a sensor's 3D orientation, as a quaternion, from a gyroscope and an accelerometer (IMU, 6-axis), optionally with a magnetometer (MARG, 9-axis). Everything is built by hand with the standard library only, quaternion algebra and magnetometer calibration included, and checked against the reference orientations of real recordings.
 
 ## How it works
 
-The filter estimates the rotation `q` between the sensor frame, where the readings are taken, and a fixed Earth frame, where gravity and north are known.
+The filter estimates the rotation `q` between the sensor frame, where the readings are taken, and a fixed Earth frame, where gravity and north are known. In the filter's Earth frame, x points to magnetic north, y to the west and z up.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/frames_dark.png">
@@ -14,53 +14,68 @@ The filter estimates the rotation `q` between the sensor frame, where the readin
 At each sample:
 
 1. **Predict:** integrate the gyroscope, `q̇ω = ½ q ⊗ (0, ω)`. This is accurate over short periods but drifts.
-2. **Correct:** take one gradient-descent step that aligns the measured gravity (and, in MARG mode, the magnetic field) with the Earth frame.
-3. **Fuse:** combine both with a single gain `β`, integrate over `dt` and normalize.
+2. **Correct:** take one gradient-descent step, `∇f = Jᵀf`, that aligns the measured gravity (and, in MARG mode, the magnetic field) with the Earth frame.
+3. **Fuse:** combine both with a single gain `β`, `q̇ = q̇ω − β · ∇f / ‖∇f‖`, integrate over `dt` and normalize.
 
 ```mermaid
 flowchart LR
     Q0(["Previous orientation q"])
-    G["Gyroscope ω"] --> P["1 · Predict<br/>q̇ω = ½ q ⊗ (0, ω)"]
+    G["Gyroscope ω<br/>(minus the estimated bias)"] --> P["1 · Predict<br/>q̇ω = ½ q ⊗ (0, ω)"]
     Q0 --> P
     Q0 --> C
     A["Accelerometer a"] --> C["2 · Correct<br/>one gradient-descent step<br/>on the alignment error f"]
-    M["Magnetometer m<br/>(MARG mode only)"] -.-> C
+    M["Magnetometer m<br/>calibrated, disturbed readings skipped<br/>(MARG mode only)"] -.-> C
     P --> F["3 · Fuse<br/>q̇ = q̇ω − β · ∇f / ‖∇f‖"]
     C --> F
     F --> I["Integrate and normalize<br/>q ← q + q̇ · dt"]
     I --> Q1(["New orientation q"])
 ```
 
+Details, with the equation numbers of Madgwick's 2010 report:
+
+| Part | What the code does | Where |
+|---|---|---|
+| Gravity error | `f_g = q* ⊗ (0, 0, 0, 1) ⊗ q − â`, Jacobian `J_g` (eq. 25–26). The accelerometer reads "up" at rest: it measures the push against gravity. | `gravity_directions`, `gravity_jacobian` |
+| Magnetic error | `f_b = q* ⊗ b ⊗ q − m̂`, Jacobian `J_b` (eq. 29–32) | `magnetic_directions`, `magnetic_jacobian` |
+| Magnetic distortion | The reference field `b = (0, bx, 0, bz)` is rebuilt from each reading: rotated into the Earth frame, its horizontal part folded onto x (eq. 45–46). Only the dip is kept, so the heading can't be pulled off by a local field. | `magnetic_reference` |
+| Magnetometer calibration | Hard-iron offset and soft-iron matrix from a robust ellipsoid fit; readings whose strength is more than 15% off the usual field are skipped for that sample (6-axis update). | `calibration.py` |
+| Gyroscope bias | `ω_ε = 2 q* ⊗ ∇f/‖∇f‖`, `bias += ζ · ω_ε · dt`, subtracted from every reading (eq. 47–49). Optionally updated only at rest. Off by default (`ζ = 0`). | `approximate`, `at_rest` |
+| Missing data | No accelerometer, or an all-zero reading: gyroscope only. No magnetometer, or an all-zero reading: 6-axis update. | `approximate` |
+
 ## Current state
 
 ```mermaid
 flowchart LR
-    D[("data/*.csv<br/>Kaggle recordings<br/>✅")] --> L["load_data.py<br/>parse, convert units, dt<br/>⏳"]
-    L --> R["run.py<br/>run the filter on a recording<br/>⏳"]
+    D[("data/*.csv<br/>Kaggle recordings<br/>✅")] --> L["load_data.py<br/>parse, convert units, dt<br/>✅"]
+    L --> R["run.py<br/>run and compare with the reference<br/>✅"]
     subgraph core [Filter core]
-        Q["quaternion.py<br/>quaternion algebra<br/>🚧 in madgwick.py for now"] --> MW["madgwick.py<br/>Madgwick filter<br/>🚧 skeleton"]
-        FB["filter.py<br/>common filter interface<br/>⏳"] --> MW
+        Q["quaternion.py<br/>quaternion algebra<br/>🚧 in madgwick.py for now"] --> MW["madgwick.py<br/>Madgwick filter, IMU and MARG<br/>✅"]
+        CAL["calibration.py<br/>magnetometer calibration<br/>✅"] --> MW
+        FB["filter.py<br/>common filter interface<br/>⏳ stub"] -.-> MW
     end
     MW --> R
-    R --> E["Evaluation<br/>angular error, plots<br/>⏳"]
+    R --> E["Evaluation<br/>tilt, full and gravity-check errors ✅<br/>plots in the repo ⏳"]
     D -. "reference orientation" .-> E
-    T["tests.py<br/>quaternion tests ✅<br/>filter tests ⏳"] -.-> Q
+    T["tests.py<br/>104 tests ✅"] -.-> core
 
     classDef done fill:#dff3df,stroke:#0ca30c,color:#0b0b0b
     classDef wip fill:#fdf0d5,stroke:#eda100,color:#0b0b0b
     classDef todo fill:#f0efec,stroke:#898781,color:#0b0b0b,stroke-dasharray:4 3
-    class D done
-    class Q,MW,T wip
-    class L,R,E,FB todo
+    class D,L,R,MW,CAL,T done
+    class Q,E wip
+    class FB todo
 ```
 
 ✅ done · 🚧 in progress · ⏳ not started
 
-- **Working and tested** (`tests.py`): Hamilton product, scalar `*` and `/`, conjugate, norm, inverse.
-- **Known issues:**
-  - `__add__` adds `other` instead of `other.w`, `other.x`, … so `q + p` raises a `TypeError`.
-  - `Madgwick` starts from the zero quaternion. It should start from the identity `(1, 0, 0, 0)`.
-- **Filter:** only the gyroscope prediction step is started.
+| File | Contents |
+|---|---|
+| `madgwick.py` | `Quaternion`: Hamilton product, scalar `*` and `/`, `+`, `−`, negation, conjugate, norm, inverse, `normalize()`, `from_axis_angle`, `sandwich` (`q ⊗ x ⊗ q*`, sensor → Earth) and `unsandwich` (`q* ⊗ x ⊗ q`, Earth → sensor). `Madgwick`: the filter, one sample per call to `approximate(Gyro, Accel, Mag, dt)`. |
+| `calibration.py` | `fit(readings)` returns a `MagCalibration` (offset, matrix, field strength) with `apply()` and `is_disturbed()`. Ellipsoid fit by least squares, Gauss-Jordan solver and Jacobi eigen-decomposition, all by hand. |
+| `load_data.py` | `load(name)` returns a `Recording` of `Sample`s (gyroscope in rad/s, accelerometer, magnetometer or `None`, cleaned reference quaternion, Euler angles) and its `dt`. `python load_data.py` prints a summary. |
+| `run.py` | Runs the filter on the recordings and prints the error statistics, optionally every sample to a CSV. |
+| `tests.py` | 104 unit tests: the quaternion algebra, both error directions, the update without sensors, the calibration on synthetic distorted fields, and bias compensation. |
+| `quaternion.py`, `filter.py` | Empty placeholders for the planned split (see the roadmap). |
 
 ## Dataset
 
@@ -71,40 +86,90 @@ flowchart LR
   <img alt="Four stacked line charts over the first 2,000 samples of IMU_Data_5.csv: gyroscope angular rate up to about ±400 °/s, accelerometer readings between about −16 and 24 m/s², magnetometer readings between about −35 and 35 µT, and the reference Euler angles. The x, y and z axes are drawn in blue, orange and green." src="docs/images/dataset_overview_light.png">
 </picture>
 
-Units, inferred from the values: gyroscope °/s, accelerometer m/s², magnetometer µT, Euler angles °. `Quat_0` is the scalar part `w`. When loading:
+What `load_data.py` handles, found by checking the data:
 
-- Convert the gyroscope to rad/s.
-- Strip the space-padded header of `IMU_Data_1.csv`.
-- Find the sampling rate, which the files don't give, to get `dt`.
-- Normalize the reference quaternions (norms range from 0.96 to 1.04, and `IMU_Data_5.csv` has one near zero) and compare them up to sign, since `q` and `−q` are the same rotation.
+- **Units:** gyroscope °/s (converted to rad/s), accelerometer m/s², magnetometer µT, Euler angles °. `Quat_0` is the scalar part `w`.
+- **Sampling interval:** the files don't give it. Estimated from the gyroscope against the reference's rotation: `dt ≈ 0.00957 s` (about 104.5 Hz).
+- **Reference quaternions:** normalized; the unusable ones (norm more than 0.1 away from 1, such as one near zero in `IMU_Data_5.csv`) become `None`. Compared up to sign, since `q` and `−q` are the same rotation.
+- **Reference frame:** same convention as the filter (sensor → Earth), but its Earth frame is ENU (x east, y north, z up). `run.py` turns it into the filter's frame with a −90° rotation about z (`ENU_TO_FILTER`).
+- **Header:** `IMU_Data_1.csv` has a space-padded header, which is stripped.
+- **Magnetometer:** mostly calibrated by the sensor already. The pooled fit finds almost no hard-iron offset; x reads about 6% weak and z about 3% strong. The field is about 32.7 µT. `IMU_Data_4.csv` has a strong disturbance, up to 446 µT.
+
+## Results
+
+`python run.py` with the defaults (`β = 0.04`, magnetometer calibrated, disturbed readings skipped, no bias compensation). Errors in degrees, against the sensor's own orientation:
+
+| Recording | Tilt mean | Tilt p95 | Full mean | Full p95 | Gravity check: filter | Gravity check: reference |
+|---|---:|---:|---:|---:|---:|---:|
+| IMU_Data_1 | 14.21 | 34.17 | 16.73 | 35.41 | 3.84 | 2.56 |
+| IMU_Data_1 (No Mag) | 5.22 | 10.67 | – | – | 4.13 | 4.38 |
+| IMU_Data_2 | 27.40 | 40.99 | 39.59 | 65.71 | 5.95 | 7.80 |
+| IMU_Data_2 (No Mag) | 7.72 | 17.24 | – | – | 1.18 | 1.80 |
+| IMU_Data_3 | 8.48 | 24.60 | 16.40 | 47.16 | 6.13 | 6.46 |
+| IMU_Data_3 (No Mag) | 4.86 | 10.67 | – | – | 0.79 | 1.28 |
+| IMU_Data_4 | 8.49 | 15.59 | 11.72 | 21.14 | 5.98 | 6.84 |
+| IMU_Data_5 | 6.20 | 12.69 | 9.86 | 17.56 | 12.78 | 12.47 |
+
+- **Tilt** is the angle between the "up" of the estimate and of the reference. It ignores heading, so it works for every recording.
+- **Full** is the whole rotation between the two, `2·acos(|⟨q_est, q_ref⟩|)`. Only for 9-axis recordings: without a magnetometer the heading can't be observed.
+- **Gravity check:** when the sensor is nearly still (`|a|` within 0.5 m/s² of 9.81 and `|ω|` under 30 °/s), the accelerometer points straight up, so it is an independent check. Mean angle between each orientation's "up" and the accelerometer, per sample.
+
+What the runs show:
+
+- **The reference isn't ground truth.** On the gravity check the filter is as close to the accelerometer as the reference is, or closer, in 6 of 8 recordings. Most of the large `IMU_Data_2` error is the reference drifting, including a jump of about 45° near 255 s.
+- **`β`:** a sweep puts 0.03–0.05 rad/s closest to the reference; 0.04 is the default. `dt` is not a tuning knob: it must match the real sampling interval, and setting it 20% off multiplies the errors by 4 to 14.
+- **Magnetometer calibration** helps a little. Skipping disturbed readings matters mostly for `IMU_Data_4`.
+- **Gyroscope bias compensation doesn't help here.** Updated at every sample, as in the paper, it makes things much worse (mean full error 18.9° → 28.5° at `ζ = 0.003`): during fast motion the correction is often wrong, and the bias absorbs it. Updated only at rest, its estimates are sensible (0.1–0.4 °/s) and the errors barely change, slightly worse on `IMU_Data_5`. The sensor most likely removes its gyroscope offset itself, so `ζ` stays 0.
+
+## Usage
+
+Python 3.12 or later (for `math.sumprod`), standard library only.
+
+```python
+from madgwick import Madgwick
+from load_data import load
+
+rec = load("IMU_Data_5")
+f = Madgwick(beta=0.04)
+for s in rec:
+    f.approximate(s.gyro, s.accel, s.mag, rec.dt)
+print(f.quaternion)
+```
+
+```bash
+python -m unittest tests -v               # run the tests
+python load_data.py                       # summary of every recording
+python run.py                             # every recording, default settings
+python run.py IMU_Data_5 --beta 0.05      # chosen recordings and gain
+python run.py IMU_Data_5 --csv out.csv    # also save every sample's estimate and errors
+python run.py --no-mag-cal                # magnetometer readings as recorded
+python run.py --zeta 0.01                 # gyroscope bias compensation, updated at rest
+python run.py --zeta 0.01 --bias-anytime  # ... updated at every sample, as in the paper
+python docs/make_figures.py               # regenerate the README figures (needs numpy and matplotlib)
+```
+
+Other `run.py` options: `--skip` (seconds left out at the start) and `--mag-tolerance` (fraction of the field strength beyond which a reading is skipped, default 0.15). `python run.py -h` lists them all. A full run of the 8 recordings takes about 13 seconds.
 
 ## Roadmap
 
 ```mermaid
 flowchart LR
-    P1["1 · Quaternion<br/>foundations<br/>🚧"] --> P2["2 · Data<br/>loading<br/>⏳"] --> P3["3 · IMU mode<br/>(6-axis)<br/>⏳"] --> P4["4 · MARG mode<br/>(9-axis)<br/>⏳"] --> P5["5 · Evaluation<br/>⏳"] --> P6["6 · Extensions<br/>⏳"]
+    P1["1 · Quaternion<br/>foundations<br/>🚧"] --> P2["2 · Data<br/>loading<br/>✅"] --> P3["3 · IMU mode<br/>(6-axis)<br/>✅"] --> P4["4 · MARG mode<br/>(9-axis)<br/>✅"] --> P5["5 · Evaluation<br/>🚧"] --> P6["6 · Extensions<br/>⏳"]
 
+    classDef done fill:#dff3df,stroke:#0ca30c,color:#0b0b0b
     classDef wip fill:#fdf0d5,stroke:#eda100,color:#0b0b0b
     classDef todo fill:#f0efec,stroke:#898781,color:#0b0b0b,stroke-dasharray:4 3
-    class P1 wip
-    class P2,P3,P4,P5,P6 todo
+    class P2,P3,P4 done
+    class P1,P5 wip
+    class P6 todo
 ```
 
-1. **Quaternion foundations:** fix `__add__`; add `__sub__`, `__neg__`, `normalize()`, vector rotation and Euler conversion; move the class to `quaternion.py`.
-2. **Data loading** (`load_data.py`): parse the files, convert units, get `dt`, clean the references.
-3. **IMU mode:** prediction, gradient-descent correction with the accelerometer, fusion with `β`. Validate on the No Mag recordings.
-4. **MARG mode:** add the magnetometer term and magnetic distortion compensation, and optionally gyroscope bias compensation (`ζ`).
-5. **Evaluation** (`run.py`): angular error `2·acos(|⟨q_est, q_ref⟩|)`, Euler RMSE, plots, tuning `β`.
+1. **Quaternion foundations:** ✅ `+`, `−`, negation, `normalize()`, vector rotation (`sandwich`, `unsandwich`). Left: Euler conversion, and moving the class to `quaternion.py`.
+2. **Data loading** ✅ (`load_data.py`).
+3. **IMU mode** ✅: prediction, gradient-descent correction with the accelerometer, fusion with `β`.
+4. **MARG mode** ✅: magnetometer term, magnetic distortion compensation, magnetometer calibration with disturbance skipping, gyroscope bias compensation (`ζ`, optionally at rest only).
+5. **Evaluation:** ✅ tilt, full and gravity-check errors, `β` tuning. Left: Euler RMSE, and plots generated in the repo.
 6. **Extensions:** compare other filters (complementary, Mahony, EKF) through `filter.py`; speed things up with NumPy.
-
-## Usage
-
-Python 3, standard library only. The filter can't run yet.
-
-```bash
-python -m unittest tests -v    # run the quaternion tests
-python docs/make_figures.py    # regenerate the README figures (needs numpy and matplotlib)
-```
 
 ## References
 
