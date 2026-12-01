@@ -23,10 +23,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-try:
-    from quaternion import Quaternion  # planned home of the class
-except ImportError:
-    from madgwick import Quaternion  # where the class lives for now
+from quaternion import Quaternion
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 
