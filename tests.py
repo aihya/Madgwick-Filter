@@ -12,10 +12,7 @@ because values like 1/30 can't be represented exactly (see q * q.inverse).
 import math
 import unittest
 
-try:
-    from quaternion import Quaternion  # planned home of the class
-except ImportError:
-    from madgwick import Quaternion  # where the class lives for now
+from quaternion import Quaternion
 
 from madgwick import Madgwick
 
@@ -424,6 +421,68 @@ class TestNormalize(QuaternionTestCase):
             Quaternion().normalize()
 
 
+def same_rotation(p, q):
+    """True when p and q are the same rotation: q and −q are, so compare |⟨p, q⟩| with 1."""
+    p, q = p.normalize(), q.normalize()
+    return math.isclose(abs(dot(components(p), components(q))), 1.0, abs_tol=1e-9)
+
+
+class TestEuler(QuaternionTestCase):
+    """from_euler / to_euler: (roll, pitch, yaw) in radians, ZYX order."""
+
+    def test_identity_is_all_zeros(self):
+        self.assertVecAlmostEqual(Quaternion(1, (0, 0, 0)).to_euler(), (0, 0, 0))
+        self.assertQuatAlmostEqual(Quaternion.from_euler(0, 0, 0), (1, 0, 0, 0))
+
+    def test_each_angle_turns_about_its_own_axis(self):
+        for axis, angles in (((1, 0, 0), (0.3, 0, 0)), ((0, 1, 0), (0, 0.3, 0)), ((0, 0, 1), (0, 0, 0.3))):
+            with self.subTest(axis=axis):
+                q = about_axis(axis, math.degrees(0.3))
+                self.assertQuatAlmostEqual(Quaternion.from_euler(*angles), q)
+                self.assertVecAlmostEqual(q.to_euler(), angles)
+
+    def test_roll_is_applied_before_yaw(self):
+        # Roll 90° takes the sensor's y axis to z, then yaw about z leaves it there. In the
+        # other order (yaw, then roll) it would end on −x.
+        q = Quaternion.from_euler(math.pi / 2, 0, math.pi / 2)
+        self.assertVecAlmostEqual(rotate(q, (0, 1, 0)), (0, 0, 1))
+
+    def test_round_trip_from_angles(self):
+        for roll in (-3.0, -1.2, 0.0, 0.7, 3.1):
+            for pitch in (-1.5, -0.4, 0.0, 0.9, 1.5):
+                for yaw in (-3.1, -0.5, 0.0, 2.0, 3.0):
+                    with self.subTest(roll=roll, pitch=pitch, yaw=yaw):
+                        angles = Quaternion.from_euler(roll, pitch, yaw).to_euler()
+                        self.assertVecAlmostEqual(angles, (roll, pitch, yaw), tol=1e-9)
+
+    def test_round_trip_from_quaternion(self):
+        for s in SAMPLES:
+            with self.subTest(q=s):
+                self.assertTrue(same_rotation(Quaternion.from_euler(*quat(s).to_euler()), quat(s)))
+
+    def test_scale_and_sign_do_not_change_the_angles(self):
+        q = quat(SAMPLES[4])
+        self.assertVecAlmostEqual((3 * q).to_euler(), q.to_euler())
+        self.assertVecAlmostEqual((-q).to_euler(), q.to_euler())
+
+    def test_angles_stay_in_range(self):
+        for s in SAMPLES:
+            roll, pitch, yaw = quat(s).to_euler()
+            self.assertTrue(-math.pi <= roll <= math.pi and -math.pi / 2 <= pitch <= math.pi / 2
+                            and -math.pi <= yaw <= math.pi)
+
+    def test_gimbal_lock(self):
+        # At pitch ±90° only yaw − roll (or yaw + roll) is defined: roll is reported as 0,
+        # and the angles still give back the same rotation.
+        for pitch in (math.pi / 2, -math.pi / 2):
+            with self.subTest(pitch=pitch):
+                q = Quaternion.from_euler(0.4, pitch, 1.1)
+                roll, got_pitch, yaw = q.to_euler()
+                self.assertEqual(roll, 0.0)
+                self.assertAlmostEqual(got_pitch, pitch, places=12)
+                self.assertTrue(same_rotation(Quaternion.from_euler(roll, got_pitch, yaw), q))
+
+
 # ---------------------------------------------------------------------------
 # Madgwick filter
 # ---------------------------------------------------------------------------
@@ -787,6 +846,42 @@ class TestRestOnlyBiasUpdate(QuaternionTestCase):
     def test_without_limits_every_sample_counts(self):
         f = Madgwick(zeta=0.01)
         self.assertTrue(f.at_rest((5.0, 5.0, 5.0), (0.0, 0.0, 30.0)))
+
+
+class TestEulerError(QuaternionTestCase):
+    """run.euler_error: estimate − reference for (roll, pitch, yaw), in degrees."""
+
+    def setUp(self):
+        import run
+        self.euler_error = run.euler_error
+        self.d = math.radians
+
+    def test_same_orientation_gives_zeros(self):
+        q = Quaternion.from_euler(self.d(20), self.d(-30), self.d(100))
+        self.assertVecAlmostEqual(self.euler_error(q, q), (0, 0, 0), tol=1e-9)
+
+    def test_each_axis_and_its_sign(self):
+        ref = Quaternion.from_euler(self.d(10), self.d(20), self.d(30))
+        est = Quaternion.from_euler(self.d(13), self.d(18), self.d(35))
+        self.assertVecAlmostEqual(self.euler_error(est, ref), (3, -2, 5), tol=1e-9)
+
+    def test_error_wraps_across_180(self):
+        ref = Quaternion.from_euler(0, 0, self.d(179))
+        est = Quaternion.from_euler(0, 0, self.d(-179))
+        self.assertVecAlmostEqual(self.euler_error(est, ref), (0, 0, 2), tol=1e-9)
+
+    def test_heading_offset_only_moves_yaw(self):
+        # A turn about the Earth's vertical changes the heading, not the tilt: what makes
+        # roll and pitch comparable in the 6-axis recordings.
+        ref = Quaternion.from_euler(self.d(25), self.d(-40), self.d(60))
+        est = about_axis((0, 0, 1), 70) * ref
+        self.assertVecAlmostEqual(self.euler_error(est, ref), (0, 0, 70), tol=1e-9)
+
+    def test_near_gimbal_lock_is_left_out(self):
+        level = Quaternion.from_euler(0, 0, 0)
+        steep = Quaternion.from_euler(0, self.d(85), 0)
+        self.assertIsNone(self.euler_error(steep, level))
+        self.assertIsNone(self.euler_error(level, steep))
 
 
 if __name__ == "__main__":
