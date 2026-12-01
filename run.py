@@ -6,7 +6,7 @@ Usage:
     python run.py IMU_Data_5 --beta 0.05   # chosen recordings and gain
     python run.py IMU_Data_5 --csv out.csv # also save every sample's estimate and errors
 
-Three measures are reported, in degrees:
+Four measures are reported, in degrees:
 
     tilt     angle between the "up" direction of the estimate and of the reference, both in
              the sensor frame. It ignores heading, so it is meaningful for every recording.
@@ -18,6 +18,13 @@ Three measures are reported, in degrees:
              is_still), the accelerometer points straight at "up", so it is an independent
              check: the mean angle between each orientation's "up" and the accelerometer,
              over the still samples only. Shown for the filter and for the reference.
+    euler    the error split by axis: roll, pitch and yaw (ZYX, Quaternion.to_euler) of the
+             estimate minus those of the reference, wrapped to ±180°. The mean shows a
+             steady offset on one axis, the RMS its size overall. Yaw is only for 9-axis
+             recordings, for the same reason as full. Samples where either orientation is
+             within 10° of pitch ±90° are left out (see EULER_MAX_PITCH), and the share
+             used is shown. The Euler angles come from the quaternions, not from the files'
+             Euler columns, which don't match them exactly (see the README).
 
 How the reference is compared (checked on the data, see the README):
     - Its quaternion uses the same convention as the filter (sensor -> Earth, z up):
@@ -41,7 +48,8 @@ import math
 
 import calibration
 from load_data import load, recordings
-from madgwick import Madgwick, Quaternion
+from madgwick import Madgwick
+from quaternion import Quaternion
 
 UP = Madgwick.GRAVITY
 
@@ -59,6 +67,11 @@ STILL_GYRO_MAX = 30.0     # °/s
 # than "still" above, because the bias is a small rate and must not absorb motion.
 BIAS_REST_GYRO = 10.0     # °/s
 BIAS_REST_ACCEL = 0.5     # m/s² away from G
+
+# Near pitch ±90° (gimbal lock) roll and yaw turn about almost the same axis: a tiny change
+# in orientation can move both by a lot, in opposite directions. Their errors mean nothing
+# there, so those samples are left out of the Euler breakdown.
+EULER_MAX_PITCH = 80.0    # degrees
 
 
 def unit(v):
@@ -121,6 +134,18 @@ def full_error(estimate, reference):
     return math.degrees(2 * math.acos(min(1.0, dot)))
 
 
+def euler_error(estimate, reference):
+    """Estimate minus reference for (roll, pitch, yaw), in degrees wrapped to ±180°.
+
+    None when either orientation is too close to gimbal lock (see EULER_MAX_PITCH).
+    """
+    est = [math.degrees(a) for a in estimate.to_euler()]
+    ref = [math.degrees(a) for a in reference.to_euler()]
+    if max(abs(est[1]), abs(ref[1])) > EULER_MAX_PITCH:
+        return None
+    return tuple(math.remainder(e - r, 360.0) for e, r in zip(est, ref))
+
+
 def is_still(sample):
     """True when the accelerometer is measuring gravity alone (see STILL_ACCEL_TOL, STILL_GYRO_MAX)."""
     return (abs(math.hypot(*sample.accel) - G) < STILL_ACCEL_TOL
@@ -179,17 +204,35 @@ def save_csv(path, recording, results):
                     "est_w", "est_x", "est_y", "est_z",
                     "ref_w", "ref_x", "ref_y", "ref_z",
                     "tilt_error_deg", "full_error_deg",
-                    "still", "est_gravity_error_deg", "ref_gravity_error_deg"])
+                    "still", "est_gravity_error_deg", "ref_gravity_error_deg",
+                    "roll_error_deg", "pitch_error_deg", "yaw_error_deg"])
         for i, ((est, ref), sample) in enumerate(zip(results, recording)):
             still = is_still(sample)
             est_gravity = gravity_error(est, sample.accel) if still else ""
             if ref is None:
-                w.writerow([i, i * recording.dt, est.w, *est.v] + [""] * 6 + [int(still), est_gravity, ""])
+                w.writerow([i, i * recording.dt, est.w, *est.v] + [""] * 6 + [int(still), est_gravity, ""] + [""] * 3)
                 continue
             full = full_error(est, ref) if recording.has_mag else ""
             ref_gravity = gravity_error(ref, sample.accel) if still else ""
+            euler = euler_error(est, ref) or ("", "", "")
+            if not recording.has_mag:
+                euler = euler[:2] + ("",)  # no magnetometer: the heading isn't comparable
             w.writerow([i, i * recording.dt, est.w, *est.v, ref.w, *ref.v,
-                        tilt_error(est, ref), full, int(still), est_gravity, ref_gravity])
+                        tilt_error(est, ref), full, int(still), est_gravity, ref_gravity, *euler])
+
+
+def euler_line(recording, pairs):
+    """One row of the Euler table: mean and RMS of each axis's error, and the share of samples used."""
+    errors = [e for e in (euler_error(est, ref) for est, ref in pairs) if e is not None]
+    line = f"{recording.name:22s}"
+    if not errors:
+        return line + f"{'no sample outside gimbal lock':>51s}"
+    for axis in range(3 if recording.has_mag else 2):
+        values = [e[axis] for e in errors]
+        line += f"{sum(values) / len(values):11.2f}{math.sqrt(sum(v * v for v in values) / len(values)):6.2f}"
+    if not recording.has_mag:
+        line += f"{'n/a':>17s}"
+    return line + f"{len(errors) / len(pairs):10.0%}"
 
 
 def main():
@@ -238,6 +281,7 @@ def main():
     print(f"{'':22s} {'tilt error (°)':^30s}  {'full error (°)':^30s}   {'gravity check, mean (°)':^24s}")
     print(f"{'recording':22s}" + f" {'mean':>7s}{'rms':>7s}{'p95':>8s}{'max':>8s}" * 2
           + f"   {'filter':>7s}{'ref':>7s}{'still':>10s}")
+    euler_lines = []
     for name in names:
         rec = load(name)
         results = run(rec, args.beta, mag_cal, mag_tol, args.zeta, not args.bias_anytime)
@@ -259,9 +303,18 @@ def main():
         else:
             line += f"   {'–':>7s}{'–':>7s}{0:10d}"
         print(line)
+        euler_lines.append(euler_line(rec, pairs))
         if args.csv:
             save_csv(args.csv, rec, results)
             print(f"saved {len(results)} samples to {args.csv}")
+
+    print()
+    print(f"{'':22s} {'euler error, estimate − reference (°)':^48s}")
+    print(f"{'recording':22s}" + "".join(f"{a + ' mean':>11s}{'rms':>6s}" for a in ("roll", "pitch", "yaw"))
+          + f"{'used':>10s}")
+    for line in euler_lines:
+        print(line)
+    print(f"used: samples with both pitches within {EULER_MAX_PITCH:g}° of level (outside gimbal lock)")
 
 
 if __name__ == "__main__":
