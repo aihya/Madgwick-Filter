@@ -1,0 +1,857 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Data: docs/viz/data, written by docs/export_viz.py. Serve this folder over HTTP (python -m http.server -d docs/viz): browsers block fetch() from file:// pages. -->
+<title>Madgwick Error Timeline</title>
+<style>
+/* Layout: a header with the recording selector, one stacked time-series figure (shared time axis, one y-scale per panel), the 3D playback, then the reading notes. */
+:root {
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --border: rgba(11, 11, 11, 0.10);
+  --s-tilt: #257de0;
+  --s-full: #f47230;
+  --s-filter: #00b894;
+  --s-ref: #666666;
+  --band: rgba(25, 25, 25, 0.08);
+  --ax-x: #f2a600;
+  --ax-y: #ee7fac;
+  --ax-z: #6a4ce2;
+  --obj: #aeb3bb;
+  --obj-2: #3a3a3a;
+  --font: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --border: rgba(255, 255, 255, 0.10);
+    --s-tilt: #338ced; --s-full: #e76624; --s-filter: #00a888; --s-ref: #9c9c9c;
+    --band: rgba(239, 239, 239, 0.10);
+    --ax-x: #d28e05; --ax-y: #e24d8b; --ax-z: #9887ef; --obj: #6d717a; --obj-2: #d8d8d8;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #0b0b0b; --surface: #191919; --ink: #efefef; --ink-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --border: rgba(255, 255, 255, 0.10);
+  --s-tilt: #338ced; --s-full: #e76624; --s-filter: #00a888; --s-ref: #9c9c9c;
+  --band: rgba(239, 239, 239, 0.10);
+  --ax-x: #d28e05; --ax-y: #e24d8b; --ax-z: #9887ef; --obj: #6d717a; --obj-2: #d8d8d8;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { background: var(--page); color: var(--ink); font-family: var(--font); font-size: 15px; line-height: 1.55; }
+.wrap {
+  max-width: 1080px;
+  margin: 0 auto;
+  padding-block: 48px 96px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid;
+  gap: 32px;
+}
+header { display: grid; gap: 14px; }
+.eyebrow { font-size: 13px; color: var(--ink-2); margin: 0; }
+.titlerow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; }
+h1 { font-size: clamp(26px, 4vw, 34px); line-height: 1.2; margin: 0; text-wrap: balance; font-weight: 650; }
+.picker { display: flex; align-items: center; gap: 10px; font-size: 14px; color: var(--ink-2); }
+.picker select {
+  font: inherit; font-size: 15px; font-weight: 600; color: var(--ink); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; min-width: 230px; max-width: 100%;
+}
+.picker select:focus-visible { outline: 2px solid var(--s-tilt); outline-offset: 2px; }
+p { margin: 0; max-width: 72ch; }
+.lede { color: var(--ink-2); font-size: 16px; }
+.num { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--ink); }
+main { display: grid; gap: 32px; transition: opacity 0.15s; }
+main.loading { opacity: 0.45; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) { main { transition: none; } }
+
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 24px 20px 16px; position: relative; min-width: 0; }
+#chart { width: 100%; position: relative; touch-action: pan-y; min-height: 200px; }
+#chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+#chart text { font-family: var(--font); }
+.tip {
+  position: absolute; pointer-events: none; z-index: 2;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  padding: 10px 12px; font-size: 13px; min-width: 210px;
+  display: grid; gap: 4px;
+}
+.tip[hidden] { display: none; }
+.tip .t { font-weight: 600; margin-bottom: 2px; }
+.tip .r { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; align-items: center; }
+.tip .r span:last-child { font-variant-numeric: tabular-nums; text-align: right; }
+.tip .k { color: var(--ink-2); font-size: 12px; margin-top: 4px; }
+.key { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+.key.sq { border-radius: 2px; }
+.key.ln { height: 3px; border-radius: 2px; width: 12px; }
+
+/* Orientation playback */
+.player { display: grid; gap: 20px; }
+.player h2 { font-size: 17px; margin: 0; font-weight: 650; }
+.player-head { display: grid; gap: 6px; }
+.player-head p { color: var(--ink-2); font-size: 14px; }
+.player-head .caveat { color: var(--ink); border-left: 3px solid var(--axis); padding-left: 12px; }
+.views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: end; }
+.overlap-key { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); }
+.overlap-key i { display: inline-block; width: 16px; height: 0; vertical-align: 3px; margin-right: 5px; }
+.overlap-key .ghost { border-top: 2px dashed var(--ink); }
+.overlap-key .solid { border-top: 4px solid var(--obj); }
+@media (max-width: 980px) {
+  .views { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .view-overlap { grid-column: 1 / -1; }
+  .view-overlap canvas { max-width: 560px; justify-self: center; }
+}
+.view { display: grid; gap: 8px; min-width: 0; }
+.view-label { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 14px; }
+.view-label strong { font-weight: 600; }
+.view-label span { color: var(--ink-2); font-size: 13px; text-align: right; }
+.view canvas {
+  width: 100%; max-width: 100%; aspect-ratio: 4 / 3; display: block;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--page);
+  cursor: grab; touch-action: none;
+}
+.view canvas:active { cursor: grabbing; }
+.controls { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 14px; align-items: center; }
+.controls input[type="range"] { width: 100%; accent-color: var(--ink); }
+.controls output { font-variant-numeric: tabular-nums; font-size: 14px; min-width: 64px; text-align: right; }
+.controls select, .controls button {
+  font: inherit; font-size: 14px; color: var(--ink); background: var(--page);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px;
+}
+.controls button { min-width: 76px; cursor: pointer; font-weight: 600; }
+.controls button:focus-visible, .controls select:focus-visible, .controls input:focus-visible { outline: 2px solid var(--s-tilt); outline-offset: 2px; }
+.readout { display: flex; flex-wrap: wrap; gap: 6px 22px; font-size: 14px; color: var(--ink-2); }
+.axes-key { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); }
+.axes-key i { display: inline-block; width: 14px; height: 4px; border-radius: 2px; vertical-align: 3px; margin-right: 6px; }
+.fallback { grid-column: 1 / -1; padding: 24px; border: 1px dashed var(--border); border-radius: 8px; color: var(--ink-2); }
+
+/* Error by axis: one tile per Euler angle */
+.axis-card { display: grid; gap: 18px; }
+.axis-card h2 { font-size: 17px; margin: 0; font-weight: 650; }
+.axis-head { display: grid; gap: 6px; }
+.axis-head p { color: var(--ink-2); font-size: 14px; }
+.axis-head .finding { color: var(--ink); border-left: 3px solid var(--axis); padding-left: 12px; }
+.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.tile { background: var(--page); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; display: grid; gap: 2px; align-content: start; min-width: 0; }
+.tile .lab { font-size: 13px; color: var(--ink-2); display: flex; align-items: center; gap: 8px; }
+.tile .big { font-size: 28px; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.tile .big small { font-size: 13px; font-weight: 500; color: var(--ink-2); margin-left: 6px; }
+.tile .sub { font-size: 13px; color: var(--ink-2); }
+.tile .sub .num { font-weight: 600; }
+
+.notes { display: grid; gap: 20px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.note { display: grid; gap: 6px; align-content: start; }
+.note h2 { font-size: 15px; margin: 0; font-weight: 650; }
+.note p { color: var(--ink-2); font-size: 14px; }
+
+details { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 14px 20px; }
+summary { cursor: pointer; font-weight: 600; }
+summary:focus-visible { outline: 2px solid var(--s-tilt); outline-offset: 3px; border-radius: 4px; }
+.tablewrap { overflow-x: auto; margin-top: 14px; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
+th, td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th { color: var(--ink-2); font-weight: 500; }
+th:first-child, td:first-child { text-align: left; }
+.error-box { padding: 20px; border: 1px dashed var(--border); border-radius: 8px; color: var(--ink-2); }
+
+@media (max-width: 760px) {
+  .notes { grid-template-columns: minmax(0, 1fr); }
+  .card { padding: 18px 12px 12px; }
+  .views { grid-template-columns: minmax(0, 1fr); }
+  .controls { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .controls select { grid-column: 1 / -1; justify-self: start; }
+  .picker { width: 100%; }
+  .picker select { flex: 1; min-width: 0; }
+}
+@media (max-width: 560px) {
+  .tiles { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header>
+    <p class="eyebrow" id="eyebrow">run.py · half-second averages</p>
+    <div class="titlerow">
+      <h1 id="title">Filter error over time</h1>
+      <label class="picker" for="recording">Recording
+        <select id="recording"><option>Loading…</option></select>
+      </label>
+    </div>
+    <p class="lede" id="lede">Loading the recording…</p>
+  </header>
+
+  <main id="main" class="loading">
+    <div class="card">
+      <div id="chart" role="img" aria-label="Five stacked time-series panels: error between filter and reference, the same error split into roll, pitch and yaw, agreement of each with the accelerometer in still moments, rotation speed, and acceleration magnitude."></div>
+    </div>
+
+    <section class="card axis-card" aria-labelledby="axis-title">
+      <div class="axis-head">
+        <h2 id="axis-title">Error by axis</h2>
+        <p id="axis-intro"></p>
+        <p class="finding" id="axis-finding"></p>
+      </div>
+      <div class="tiles" id="tiles"></div>
+    </section>
+
+    <section class="card player" aria-labelledby="player-title">
+      <div class="player-head">
+        <h2 id="player-title">Orientation playback</h2>
+        <p>The same moment seen three ways: the sensor's own orientation from the data file, the filter's estimate, and both on top of each other. All are drawn in the filter's Earth frame (x north, z up). In the overlap, the dashed outline is the reference and the solid board is the filter: when they agree, the outline sits exactly on the board. Press Play, drag the slider, or click the chart above to jump to a moment. Drag any view to turn the camera.</p>
+        <p class="caveat" id="heading-note" hidden>This recording has no magnetometer, so neither estimate knows the heading. The reference has been turned about the vertical to start with the filter's heading. Compare the tilt of the two boards, not where they point.</p>
+      </div>
+      <div class="views" id="views">
+        <div class="view">
+          <div class="view-label"><strong>Reference</strong><span id="ref-source">Quat_0–3 from the data file</span></div>
+          <canvas id="view-ref" aria-label="3D view of the reference orientation"></canvas>
+        </div>
+        <div class="view">
+          <div class="view-label"><strong>Filter estimate</strong><span id="est-source">Madgwick filter</span></div>
+          <canvas id="view-est" aria-label="3D view of the filter's estimated orientation"></canvas>
+        </div>
+        <div class="view view-overlap">
+          <div class="view-label"><strong>Overlap</strong>
+            <span class="overlap-key"><span><i class="ghost"></i>reference</span><span><i class="solid"></i>filter</span></span>
+          </div>
+          <canvas id="view-both" aria-label="3D view with the reference orientation as an outline over the filter's estimate"></canvas>
+        </div>
+      </div>
+      <div class="controls">
+        <button type="button" id="play">Play</button>
+        <input type="range" id="scrub" min="0" max="287" step="0.1" value="0" aria-label="Time in seconds">
+        <output id="time-out" for="scrub">0.0 s</output>
+        <select id="speed" aria-label="Playback speed">
+          <option value="0.25">¼× speed</option>
+          <option value="1" selected>1× speed</option>
+          <option value="4">4× speed</option>
+          <option value="16">16× speed</option>
+        </select>
+      </div>
+      <div class="readout" id="readout"></div>
+      <div class="axes-key">
+        <span><i style="background: var(--ax-x)"></i>sensor x axis</span>
+        <span><i style="background: var(--ax-y)"></i>sensor y axis</span>
+        <span><i style="background: var(--ax-z)"></i>sensor z axis (board's top face)</span>
+        <span>N on the ground marks magnetic north (+x of the Earth frame)</span>
+      </div>
+    </section>
+
+    <section class="notes" aria-label="How to read the chart">
+      <div class="note"><h2>Where the error is largest</h2><p id="note-1"></p></div>
+      <div class="note"><h2>Which one matches gravity</h2><p id="note-2"></p></div>
+      <div class="note"><h2>How hard the sensor moves</h2><p id="note-3"></p></div>
+    </section>
+
+    <details>
+      <summary>Table: 10-second averages</summary>
+      <div class="tablewrap"><table id="table"></table></div>
+    </details>
+  </main>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(() => {
+  // Bucket rows: [t, tiltMean, tiltMin, tiltMax, fullMean, fullMin, fullMax, gyroMean, gyroMax, accMin, accMean, accMax, filterVsGravity, refVsGravity, stillSamples, rollErr, pitchErr, yawErr]
+  // Frame rows:  [t, est [w,x,y,z], ref [w,x,y,z] or null, tilt error, full error, [roll, pitch, yaw] error or null]
+  // Euler errors are estimate − reference in degrees (signed), null near gimbal lock; yaw is null without a magnetometer.
+  const G = 9.81, CLIP = 39.2, DEFAULT = "imu-data-2";
+  const AXES = [
+    { name: "roll", about: "x", idx: 15, color: "var(--ax-x)" },
+    { name: "pitch", about: "y", idx: 16, color: "var(--ax-y)" },
+    { name: "yaw", about: "z", idx: 17, color: "var(--ax-z)" },
+  ];
+  const signed = (v, d = 1) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + Math.abs(v).toFixed(d) + "°";
+  const axesOf = mag => mag ? AXES : AXES.slice(0, 2);
+  const S = { index: [], summary: null, D: [], F: [], T_END: 1, viewT: 0, slug: null };
+  const cache = new Map();
+
+  const $ = id => document.getElementById(id);
+  const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  const fmt = (v, d = 1) => v == null ? "–" : v.toFixed(d);
+  const niceCeil = (v, step, min) => Math.max(min, Math.ceil((v || 0) / step) * step);
+  const chart = $("chart");
+  const main = $("main");
+  const tip = document.createElement("div");
+  tip.className = "tip"; tip.hidden = true;
+
+  // ---------- Chart ----------
+  const GAP = 44, TOP = 26, BOTTOM = 30;
+  let PANELS = [], geom = null;
+
+  function scales() {
+    const D = S.D, mag = S.summary.has_mag;
+    const errPeak = Math.max(...D.map(r => (mag ? r[4] : r[1]) ?? 0));
+    const errMax = niceCeil(errPeak, 30, 30);
+    const gravPeak = Math.max(0, ...D.filter(r => r[12] != null).map(r => Math.max(r[12], r[13])));
+    const gravMax = niceCeil(gravPeak, gravPeak > 50 ? 50 : 10, 20);   // even steps, so the halfway tick is a whole number
+    const gyroMax = niceCeil(Math.max(...D.map(r => r[8])), 500, 500);
+    const accMax = niceCeil(Math.max(...D.map(r => r[11])), 25, 50);
+    const eulPeak = Math.max(0, ...D.flatMap(r => axesOf(mag).map(a => Math.abs(r[a.idx] ?? 0))));
+    const eulMax = niceCeil(eulPeak, 30, 30);
+    const thirds = m => [0, m / 3, 2 * m / 3, m], halves = m => [0, m / 2, m];
+    PANELS = [
+      { key: "err", title: mag ? "Error between filter and reference" : "Tilt error between filter and reference", h: 210, max: errMax, ticks: thirds(errMax) },
+      { key: "eul", title: (mag ? "Error by axis" : "Roll and pitch error") + ", filter − reference (mean per half-second)",
+        short: (mag ? "Error by axis" : "Roll and pitch error") + ", filter − ref.", h: 190,
+        min: -eulMax, max: eulMax, ticks: [-eulMax, -eulMax / 2, 0, eulMax / 2, eulMax] },
+      { key: "grav", title: "Distance from gravity in still moments (mean per half-second)", short: "Distance from gravity, still moments",
+        h: 150, max: gravMax, ticks: halves(gravMax) },
+      { key: "gyro", title: "Rotation speed |ω| (mean, band to max)", h: 140, max: gyroMax, ticks: halves(gyroMax) },
+      { key: "acc", title: "Acceleration magnitude |a| (mean, band min–max)", h: 140, max: accMax, ticks: halves(accMax) },
+    ];
+  }
+
+  function render() {
+    if (!S.summary) return;
+    const D = S.D, T_END = S.T_END, mag = S.summary.has_mag;
+    const W = Math.max(320, chart.clientWidth);
+    const narrow = W < 560;
+    const L = narrow ? 40 : 48, R = narrow ? 40 : 64;
+    const x = t => L + (t / T_END) * (W - L - R);
+    let y0 = TOP;
+    const panels = PANELS.map(p => { const g = { ...p, top: y0, bottom: y0 + p.h }; y0 += p.h + GAP + TOP; return g; });
+    const H = panels[panels.length - 1].bottom + BOTTOM;
+    const ink2 = "var(--ink-2)";
+    const xTick = T_END > 240 ? 30 : 20;
+
+    let s = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`;
+    panels.forEach((p, pi) => {
+      const lo = p.min ?? 0;
+      const y = v => p.bottom - ((Math.max(lo, Math.min(v, p.max)) - lo) / (p.max - lo)) * p.h;
+      p.y = y;
+      const title = narrow && p.short ? p.short : p.title;
+      // A legend sits beside the title when both fit on one line, otherwise on its own line above it
+      const legendY = (legendX) => L + title.length * 6.9 + 24 <= legendX ? p.top - 16 : p.top - 36;
+      s += `<text x="${L}" y="${p.top - 12}" fill="var(--ink)" font-size="13" font-weight="600">${title}</text>`;
+      p.ticks.forEach(v => {
+        s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="${v === 0 ? "var(--axis)" : "var(--grid)"}" stroke-width="1"/>`;
+        s += `<text x="${L - 8}" y="${y(v)}" fill="${ink2}" font-size="11" text-anchor="end" dominant-baseline="middle">${v < 0 ? "−" : ""}${Math.abs(Math.round(v))}</text>`;
+      });
+      for (let t = 0; t <= T_END; t += xTick) {
+        s += `<line x1="${x(t)}" x2="${x(t)}" y1="${p.bottom}" y2="${p.bottom + 4}" stroke="var(--axis)"/>`;
+        if (pi === panels.length - 1 && (!narrow || t % (xTick * 2) === 0)) {
+          s += `<text x="${x(t)}" y="${p.bottom + 18}" fill="${ink2}" font-size="11" text-anchor="middle">${t} s</text>`;
+        }
+      }
+      const line = (idx, color) => {
+        let d = "";
+        D.forEach(r => { if (r[idx] != null) d += (d ? "L" : "M") + x(r[0] + 0.25).toFixed(1) + "," + y(r[idx]).toFixed(1); });
+        return `<path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      };
+      const band = (lo, hi) => {
+        let top = "", bot = "";
+        D.forEach(r => { top += (top ? "L" : "M") + x(r[0] + 0.25).toFixed(1) + "," + y(r[hi]).toFixed(1); });
+        for (let i = D.length - 1; i >= 0; i--) bot += "L" + x(D[i][0] + 0.25).toFixed(1) + "," + y(lo == null ? 0 : D[i][lo]).toFixed(1);
+        return `<path d="${top + bot}Z" fill="var(--band)" stroke="none"/>`;
+      };
+      const endLabel = (idx, color, label, dy = 0) => {
+        const last = [...D].reverse().find(r => r[idx] != null);
+        return `<text x="${x(T_END) + 6}" y="${y(last[idx]) + dy}" fill="var(--ink)" font-size="12" dominant-baseline="middle"><tspan fill="${color}">●</tspan> ${label}</text>`;
+      };
+
+      if (p.key === "err") {
+        if (mag) {
+          s += line(4, "var(--s-full)") + line(1, "var(--s-tilt)");
+          const lt = [...D].reverse().find(r => r[1] != null), lf = [...D].reverse().find(r => r[4] != null);
+          const yt = y(lt[1]), yf = y(lf[4]);
+          const sep = Math.abs(yt - yf) < 16 ? (yt > yf ? 8 : -8) : 0;
+          s += endLabel(1, "var(--s-tilt)", "tilt", sep) + endLabel(4, "var(--s-full)", "full", -sep);
+        } else {
+          s += line(1, "var(--s-tilt)") + endLabel(1, "var(--s-tilt)", "tilt");
+        }
+      } else if (p.key === "eul") {
+        const axes = axesOf(mag);
+        // Lines break where a half-second has no Euler error (near gimbal lock), rather than bridging it
+        axes.forEach(a => {
+          let d = "", pen = false;
+          D.forEach(r => {
+            if (r[a.idx] == null) { pen = false; return; }
+            d += (pen ? "L" : "M") + x(r[0] + 0.25).toFixed(1) + "," + y(r[a.idx]).toFixed(1);
+            pen = true;
+          });
+          s += `<path d="${d}" fill="none" stroke="${a.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+        });
+        // Direct labels at the right end, pushed apart so they never overlap
+        const ends = axes.map(a => {
+          const last = [...D].reverse().find(r => r[a.idx] != null);
+          return last ? { a, y: y(last[a.idx]) } : null;
+        }).filter(Boolean).sort((u, v) => u.y - v.y);
+        for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 14);
+        const overflow = ends.length ? ends[ends.length - 1].y - (p.bottom + 6) : 0;
+        if (overflow > 0) ends.forEach(e => { e.y -= overflow; });
+        ends.forEach(e => {
+          s += `<text x="${x(T_END) + 6}" y="${e.y}" fill="var(--ink)" font-size="12" dominant-baseline="middle"><tspan fill="${e.a.color}">●</tspan> ${e.a.name}</text>`;
+        });
+        const legendW = axes.length * 62, ly = legendY(W - R - legendW);
+        axes.forEach((a, i) => {
+          const lx = W - R - legendW + i * 62;
+          s += `<rect x="${lx}" y="${ly - 1.5}" width="14" height="3" rx="1.5" fill="${a.color}"/>`;
+          s += `<text x="${lx + 19}" y="${ly}" fill="var(--ink)" font-size="12" dominant-baseline="middle">${a.name}</text>`;
+        });
+      } else if (p.key === "grav") {
+        let any = false;
+        D.forEach(r => {
+          if (r[13] == null) return;
+          any = true;
+          const cx = x(r[0] + 0.25);
+          s += `<line x1="${cx}" x2="${cx}" y1="${y(r[12])}" y2="${y(r[13])}" stroke="var(--grid)" stroke-width="2"/>`;
+          s += `<rect x="${cx - 4.5}" y="${y(r[13]) - 4.5}" width="9" height="9" rx="1.5" fill="var(--s-ref)" stroke="var(--surface)" stroke-width="2"/>`;
+          s += `<circle cx="${cx}" cy="${y(r[12])}" r="5" fill="var(--s-filter)" stroke="var(--surface)" stroke-width="2"/>`;
+        });
+        if (!any) s += `<text x="${(L + W - R) / 2}" y="${p.top + p.h / 2}" fill="${ink2}" font-size="13" text-anchor="middle">No still moments in this recording</text>`;
+        const lx = W - R - 135, ly = legendY(lx - 5);
+        s += `<circle cx="${lx}" cy="${ly}" r="5" fill="var(--s-filter)"/><text x="${lx + 10}" y="${ly}" fill="var(--ink)" font-size="12" dominant-baseline="middle">filter</text>`;
+        s += `<rect x="${lx + 56}" y="${ly - 4.5}" width="9" height="9" rx="1.5" fill="var(--s-ref)"/><text x="${lx + 71}" y="${ly}" fill="var(--ink)" font-size="12" dominant-baseline="middle">reference</text>`;
+      } else if (p.key === "gyro") {
+        s += band(null, 8) + line(7, "var(--ink-2)");
+      } else if (p.key === "acc") {
+        s += band(9, 11) + line(10, "var(--ink-2)");
+        [[G, "1 g"], [CLIP, "4 g"]].forEach(([v, lab]) => {
+          s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--ink)" stroke-width="1" stroke-dasharray="4 4" opacity="0.6"/>`;
+          s += `<text x="${W - R + 6}" y="${y(v)}" fill="${ink2}" font-size="11" dominant-baseline="middle">${lab}</text>`;
+        });
+      }
+    });
+    s += `<line id="xh" x1="0" x2="0" y1="${TOP - 4}" y2="${panels[panels.length - 1].bottom}" stroke="var(--ink-2)" stroke-width="1" visibility="hidden"/>`;
+    s += `<g id="hdots"></g>`;
+    s += `<line id="ph" x1="${x(S.viewT)}" x2="${x(S.viewT)}" y1="${TOP - 4}" y2="${panels[panels.length - 1].bottom}" stroke="var(--ink)" stroke-width="1.5"/>`;
+    s += `<rect id="hit" x="${L}" y="0" width="${W - L - R}" height="${H}" fill="transparent" style="cursor: pointer"/>`;
+    s += `</svg>`;
+    chart.innerHTML = s;
+    chart.appendChild(tip);
+    geom = { W, L, R, x, panels };
+    const hit = chart.querySelector("#hit");
+    hit.addEventListener("pointermove", onMove);
+    hit.addEventListener("pointerleave", hide);
+    hit.addEventListener("click", ev => setTime(timeAt(ev)));
+  }
+
+  function timeAt(ev) {
+    const rect = chart.querySelector("svg").getBoundingClientRect();
+    const px = (ev.clientX - rect.left) * (geom.W / rect.width);
+    return Math.max(0, Math.min(S.T_END, ((px - geom.L) / (geom.W - geom.L - geom.R)) * S.T_END));
+  }
+
+  function drawPlayhead() {
+    const ph = chart.querySelector("#ph");
+    if (ph && geom) { const px = geom.x(S.viewT); ph.setAttribute("x1", px); ph.setAttribute("x2", px); }
+  }
+
+  function hide() {
+    tip.hidden = true;
+    const xh = chart.querySelector("#xh"); if (xh) xh.setAttribute("visibility", "hidden");
+    const hd = chart.querySelector("#hdots"); if (hd) hd.innerHTML = "";
+  }
+
+  function onMove(ev) {
+    const D = S.D, mag = S.summary.has_mag;
+    const rect = chart.querySelector("svg").getBoundingClientRect();
+    const i = Math.max(0, Math.min(D.length - 1, Math.floor(timeAt(ev) / 0.5)));
+    const r = D[i];
+    const cx = geom.x(r[0] + 0.25);
+    const xh = chart.querySelector("#xh");
+    xh.setAttribute("x1", cx); xh.setAttribute("x2", cx); xh.setAttribute("visibility", "visible");
+    const panel = key => geom.panels.find(p => p.key === key);
+    const pe = panel("err"), pu = panel("eul"), py = panel("gyro"), pa = panel("acc");
+    let dots = r[1] != null ? `<circle cx="${cx}" cy="${pe.y(r[1])}" r="4.5" fill="var(--s-tilt)" stroke="var(--surface)" stroke-width="2"/>` : "";
+    if (mag && r[4] != null) dots += `<circle cx="${cx}" cy="${pe.y(r[4])}" r="4.5" fill="var(--s-full)" stroke="var(--surface)" stroke-width="2"/>`;
+    axesOf(mag).forEach(a => {
+      if (r[a.idx] != null) dots += `<circle cx="${cx}" cy="${pu.y(r[a.idx])}" r="4.5" fill="${a.color}" stroke="var(--surface)" stroke-width="2"/>`;
+    });
+    dots += `<circle cx="${cx}" cy="${py.y(r[7])}" r="4" fill="var(--ink-2)" stroke="var(--surface)" stroke-width="2"/>`;
+    dots += `<circle cx="${cx}" cy="${pa.y(r[10])}" r="4" fill="var(--ink-2)" stroke="var(--surface)" stroke-width="2"/>`;
+    chart.querySelector("#hdots").innerHTML = dots;
+
+    const row = (key, label, val) => `<div class="r">${key}<span>${label}</span><span>${val}</span></div>`;
+    tip.innerHTML =
+      `<div class="t">${r[0].toFixed(1)}–${(r[0] + 0.5).toFixed(1)} s</div>` +
+      row(`<span class="key ln" style="background:var(--s-tilt)"></span>`, "tilt error", fmt(r[1]) + "°") +
+      (mag ? row(`<span class="key ln" style="background:var(--s-full)"></span>`, "full error", fmt(r[4]) + "°") : "") +
+      (r[15] != null
+        ? axesOf(mag).map(a => row(`<span class="key ln" style="background:${a.color}"></span>`, `${a.name} error`, signed(r[a.idx]))).join("")
+        : `<div class="k">Near pitch ±90°: no roll, pitch, yaw breakdown</div>`) +
+      (r[13] != null
+        ? row(`<span class="key" style="background:var(--s-filter)"></span>`, "filter vs gravity", fmt(r[12]) + "°") +
+          row(`<span class="key sq" style="background:var(--s-ref)"></span>`, "reference vs gravity", fmt(r[13]) + "°")
+        : `<div class="k">Not still enough to check against gravity</div>`) +
+      row(`<span></span>`, "|ω| mean / max", `${fmt(r[7], 0)} / ${fmt(r[8], 0)} °/s`) +
+      row(`<span></span>`, "|a| min–max", `${fmt(r[9])}–${fmt(r[11])} m/s²`) +
+      `<div class="k">Click to play from here</div>`;
+    tip.hidden = false;
+    const cw = chart.clientWidth, sx = cx * (rect.width / geom.W);
+    const tw = tip.offsetWidth;
+    const left = sx + 16 + tw > cw ? sx - 16 - tw : sx + 16;
+    const sy = ev.clientY - rect.top;
+    tip.style.left = Math.max(0, left) + "px";
+    tip.style.top = Math.max(0, Math.min(rect.height - tip.offsetHeight, sy - tip.offsetHeight / 2)) + "px";
+  }
+
+  function buildTable() {
+    const D = S.D, mag = S.summary.has_mag;
+    const axes = axesOf(mag);
+    let h = `<thead><tr><th>Time</th><th>Tilt error</th>${mag ? "<th>Full error</th>" : ""}` +
+            axes.map(a => `<th>${a.name[0].toUpperCase() + a.name.slice(1)} error</th>`).join("") +
+            `<th>Filter vs gravity</th><th>Reference vs gravity</th><th>|ω| mean</th><th>|a| min–max</th></tr></thead><tbody>`;
+    for (let s = 0; s < D.length; s += 20) {
+      const ch = D.slice(s, s + 20);
+      const avg = idx => { const v = ch.map(r => r[idx]).filter(v => v != null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null; };
+      const deg = v => v == null ? "–" : fmt(v) + "°";
+      const a0 = Math.min(...ch.map(r => r[9])), a1 = Math.max(...ch.map(r => r[11]));
+      h += `<tr><td>${ch[0][0].toFixed(0)}–${(ch[ch.length - 1][0] + 0.5).toFixed(0)} s</td><td>${deg(avg(1))}</td>${mag ? `<td>${deg(avg(4))}</td>` : ""}` +
+           axes.map(a => `<td>${signed(avg(a.idx))}</td>`).join("") +
+           `<td>${deg(avg(12))}</td><td>${deg(avg(13))}</td><td>${fmt(avg(7), 0)} °/s</td><td>${a0.toFixed(1)}–${a1.toFixed(1)} m/s²</td></tr>`;
+    }
+    $("table").innerHTML = h + "</tbody>";
+  }
+
+  // ---------- Text that depends on the recording ----------
+  function writeText() {
+    const m = S.summary;
+    const n = v => `<span class="num">${typeof v === "number" ? v.toFixed(1) : v}</span>`;
+    const deg = v => n(fmt(v) + "°");
+    $("title").textContent = `${m.name}: filter error over time`;
+    const calibrated = m.has_mag && m.mag_cal;
+    $("eyebrow").textContent = `run.py · β = ${m.beta} rad/s` + (calibrated ? " · magnetometer calibrated" : "") + " · half-second averages";
+    const estSource = $("est-source");   // missing when the 3D views fell back to a message
+    if (estSource) estSource.textContent = `β = ${m.beta}` + (calibrated ? " · mag calibrated" : "");
+    $("lede").innerHTML =
+      `${m.has_mag ? "9-axis" : "6-axis"} recording, ${m.duration} s. Over the whole recording the filter's tilt differs from the reference by ${deg(m.tilt_mean)} on average` +
+      (m.has_mag ? `, and its full orientation by ${deg(m.full_mean)}.` : `. Without a magnetometer the heading can't be compared, so only tilt is shown.`);
+
+    $("note-1").innerHTML =
+      `The tilt error is highest between ${m.worst10[0].toFixed(0)} and ${(m.worst10[0] + 10).toFixed(0)} s (10-second average ${deg(m.worst10[1])}) ` +
+      `and lowest between ${m.best10[0].toFixed(0)} and ${(m.best10[0] + 10).toFixed(0)} s (${deg(m.best10[1])}). The playback opens on the worst stretch.`;
+
+    let g;
+    if (m.still_n < 50) {
+      g = `Only ${m.still_n} sample${m.still_n === 1 ? " is" : "s are"} still enough (|a| within 0.5 m/s² of 1 g, under 30 °/s) to compare against gravity: too few to tell which estimate is closer.`;
+    } else {
+      g = `In the ${n(m.still_n.toLocaleString("en"))} still samples (${m.still_s} s in all; |a| within 0.5 m/s² of 1 g, under 30 °/s), the filter is ${deg(m.still_filter)} from the accelerometer's "up" on average and the reference ${deg(m.still_ref)}, the same per-sample measure as run.py. `;
+      if (m.still_filter > 10 && m.still_ref > 10 && Math.abs(m.still_ref - m.still_filter) <= 3) {
+        g += "Both are far from it by about the same amount, so these moments may not be truly still, or the accelerometer may be offset. They can't say which estimate is better.";
+      } else if (m.still_ref > m.still_filter + 3) {
+        g += "The reference strays further from gravity than the filter, so part of the error above is the reference's.";
+      } else if (m.still_filter > m.still_ref + 3) {
+        g += "The filter strays further from gravity than the reference, so the error above is more likely the filter's.";
+      } else {
+        g += `Both stay within about ${Math.ceil(Math.max(m.still_filter, m.still_ref))}° of gravity, so neither is clearly better here.`;
+      }
+    }
+    $("note-2").innerHTML = g;
+
+    $("note-3").innerHTML =
+      `Rotation speed peaks near ${n(m.peak_gyro.toFixed(0) + " °/s")}. The largest single-axis acceleration is ${n(m.axis_acc_max.toFixed(1) + " m/s²")}` +
+      (m.clipped > 0
+        ? `, and ${n(m.clipped.toLocaleString("en"))} ${m.clipped === 1 ? "sample reaches" : "samples reach"} the 4 g level (39.2 m/s²) on at least one axis, which looks like the accelerometer clipping. During those, the accelerometer can't show gravity reliably.`
+        : `, below the 4 g level where the accelerometer seems to clip.`) +
+      (calibrated
+        ? ` The magnetometer is calibrated for this sensor (x ×${m.mag_scale[0].toFixed(3)}, y ×${m.mag_scale[1].toFixed(3)}, z ×${m.mag_scale[2].toFixed(3)}; usual field ${m.mag_field.toFixed(1)} µT). ` +
+          (m.mag_skipped > 0
+            ? `${n(m.mag_skipped.toLocaleString("en"))} of its readings (${(100 * m.mag_skipped / m.samples).toFixed(1)}%) were more than ${Math.round(m.mag_tolerance * 100)}% off that field, a sign of a nearby magnet or metal, and were skipped.`
+            : `None of its readings were far enough off that field to be skipped.`)
+        : "");
+
+    // Error by axis
+    const E = m.euler;
+    $("axis-intro").innerHTML =
+      `The same error split into the three Euler angles (ZYX order, computed from both quaternions): roll about x, pitch about y` +
+      (m.has_mag ? `, yaw about z` : ``) + `, filter minus reference. ` +
+      `RMS is the typical size of the error; the mean is the part that doesn't average out, a steady offset on that axis. ` +
+      `${n(Math.round(E.used * 100) + "%")} of samples are used: the rest are within ${90 - E.max_pitch}° of pitch ±90°, where roll and yaw can't be told apart.` +
+      (m.has_mag ? "" : ` Without a magnetometer the heading isn't comparable, so yaw is left out.`);
+    const offsets = axesOf(m.has_mag).map((a, k) => ({ a, v: E.mean[k] })).sort((u, v) => Math.abs(v.v) - Math.abs(u.v));
+    const top = offsets[0];
+    $("axis-finding").innerHTML = Math.abs(top.v) >= 5
+      ? `${top.a.name[0].toUpperCase() + top.a.name.slice(1)} carries a steady offset of ${n(signed(top.v))}: ` +
+        (top.a.name === "yaw"
+          ? `the filter and the reference disagree on where north is. The gravity check can't say which one is right, since it only sees "up".`
+          : `the filter and the reference disagree on the tilt itself, not just during motion.`)
+      : `No axis has a steady offset above 5° (largest: ${top.a.name}, ${n(signed(top.v))}): the error is noise and lag during motion, not a misalignment.`;
+    $("tiles").innerHTML = AXES.map((a, k) => {
+      const lab = `<div class="lab"><span class="key ln" style="background:${a.color}"></span>${a.name[0].toUpperCase() + a.name.slice(1)} · about ${a.about}</div>`;
+      if (E.rms[k] == null) {
+        return `<div class="tile">${lab}<div class="big">n/a</div><div class="sub">No magnetometer: the heading isn't comparable</div></div>`;
+      }
+      return `<div class="tile">${lab}<div class="big">${E.rms[k].toFixed(1)}°<small>RMS</small></div>` +
+             `<div class="sub">mean offset <span class="num">${signed(E.mean[k])}</span></div></div>`;
+    }).join("");
+
+    $("heading-note").hidden = m.has_mag;
+    const refSource = $("ref-source");
+    if (refSource) refSource.textContent = `Quat_0–3 from ${m.name}.csv` + (m.has_mag ? "" : ", heading aligned");
+  }
+
+  // ---------- 3D playback ----------
+  const scrub = $("scrub"), timeOut = $("time-out"), playBtn = $("play"), speedSel = $("speed"), readout = $("readout");
+  let paint = () => {};
+  let playing = false, last = 0;
+
+  function setTime(t) {
+    S.viewT = Math.max(0, Math.min(S.T_END, t));
+    scrub.value = S.viewT.toFixed(1);
+    timeOut.textContent = S.viewT.toFixed(1) + " s";
+    drawPlayhead();
+    paint();
+  }
+
+  function tick(now) {
+    if (!playing) return;
+    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    const next = S.viewT + dt * Number(speedSel.value);
+    if (next >= S.T_END) { setTime(S.T_END); stop(); return; }
+    setTime(next);
+    requestAnimationFrame(tick);
+  }
+  function stop() { playing = false; playBtn.textContent = "Play"; }
+  playBtn.addEventListener("click", () => {
+    if (playing) { stop(); return; }
+    if (S.viewT >= S.T_END - 0.05) setTime(0);
+    playing = true; playBtn.textContent = "Pause";
+    last = performance.now(); requestAnimationFrame(tick);
+  });
+  scrub.addEventListener("input", () => setTime(Number(scrub.value)));
+
+  function init3D() {
+    const views = $("views");
+    if (typeof THREE === "undefined") {
+      views.innerHTML = `<div class="fallback">The 3D library couldn't load, so the orientation views aren't available. The chart above still works.</div>`;
+      return;
+    }
+    const toThree = q => new THREE.Quaternion(q[1], q[2], q[3], q[0]);   // three.js order is (x, y, z, w)
+    const cam = { az: -2.35, el: 0.42, dist: 7.2 };
+
+    function textSprite(text) {
+      const c = document.createElement("canvas"); c.width = c.height = 128;
+      const mat = new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false, transparent: true });
+      const sprite = new THREE.Sprite(mat); sprite.scale.set(0.42, 0.42, 1);
+      sprite.userData.draw = color => {
+        const g = c.getContext("2d"); g.clearRect(0, 0, 128, 128);
+        g.fillStyle = color; g.font = "600 84px system-ui, -apple-system, sans-serif";
+        g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(text, 64, 68);
+        mat.map.needsUpdate = true;
+      };
+      return sprite;
+    }
+
+    function arrow(dir, length, ghost) {
+      const group = new THREE.Group();
+      const mat = new THREE.MeshStandardMaterial({ roughness: 0.5, transparent: ghost, opacity: ghost ? 0.45 : 1, depthWrite: !ghost });
+      const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, length - 0.3, 16), mat);
+      shaft.position.y = (length - 0.3) / 2;
+      const head = new THREE.Mesh(new THREE.ConeGeometry(0.12, 0.3, 20), mat);
+      head.position.y = length - 0.15;
+      group.add(shaft, head);
+      group.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+      group.userData.mat = mat;
+      return group;
+    }
+
+    // The sensor: a board whose long side is the sensor's x axis, a chip on its top (+z) face, and its axes.
+    // "solid" is the normal look; "ghost" is a see-through board with a dashed outline and faint axes.
+    function makeBody(style) {
+      const ghost = style === "ghost";
+      const body = new THREE.Group();
+      const see = { transparent: ghost, opacity: ghost ? 0.14 : 1, depthWrite: !ghost };
+      const boardMat = new THREE.MeshStandardMaterial({ roughness: 0.7, ...see });
+      const chipMat = new THREE.MeshStandardMaterial({ roughness: 0.4, ...see });
+      const board = new THREE.Mesh(new THREE.BoxGeometry(2.0, 1.2, 0.18), boardMat);
+      const edgeMat = ghost
+        ? new THREE.LineDashedMaterial({ dashSize: 0.09, gapSize: 0.06, depthTest: false, transparent: true })
+        : new THREE.LineBasicMaterial();
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(board.geometry), edgeMat);
+      if (ghost) { edges.computeLineDistances(); edges.renderOrder = 2; }
+      const chip = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.5, 0.08), chipMat); chip.position.z = 0.13;
+      const ax = [arrow(new THREE.Vector3(1, 0, 0), 1.75, ghost), arrow(new THREE.Vector3(0, 1, 0), 1.35, ghost), arrow(new THREE.Vector3(0, 0, 1), 1.3, ghost)];
+      body.add(board, edges, chip, ...ax);
+      const labels = ghost ? [] : ["x", "y", "z"].map(textSprite);
+      if (!ghost) {
+        labels[0].position.set(1.98, 0, 0); labels[1].position.set(0, 1.58, 0); labels[2].position.set(0, 0, 1.53);
+        body.add(...labels);
+      }
+      body.userData.theme = () => {
+        boardMat.color = new THREE.Color(css(ghost ? "--ink-2" : "--obj"));
+        chipMat.color = new THREE.Color(css("--obj-2"));
+        edgeMat.color = new THREE.Color(css(ghost ? "--ink" : "--obj-2"));
+        ["--ax-x", "--ax-y", "--ax-z"].forEach((v, i) => { ax[i].userData.mat.color = new THREE.Color(css(v)); });
+        labels.forEach(l => l.userData.draw(css("--ink")));
+      };
+      return body;
+    }
+
+    function makeView(canvas, styles) {
+      const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+      renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+      const scene = new THREE.Scene();
+      const camera = new THREE.PerspectiveCamera(32, 4 / 3, 0.1, 100);
+      camera.up.set(0, 0, 1);
+      const hemi = new THREE.HemisphereLight(0xffffff, 0x666666, 0.65); hemi.position.set(0, 0, 1);
+      const sun = new THREE.DirectionalLight(0xffffff, 0.55); sun.position.set(3, -4, 6);
+      scene.add(hemi, sun);
+
+      const grid = new THREE.GridHelper(6, 12); grid.rotation.x = Math.PI / 2; grid.position.z = -1.5;
+      const north = textSprite("N"); north.position.set(3.4, 0, -1.5);
+      const northLine = new THREE.Mesh(new THREE.BoxGeometry(3, 0.04, 0.01), new THREE.MeshBasicMaterial());
+      northLine.position.set(1.5, 0, -1.495);
+      scene.add(grid, north, northLine);
+
+      const bodies = styles.map(makeBody);
+      scene.add(...bodies);
+
+      function theme() {
+        renderer.setClearColor(new THREE.Color(css("--page")));
+        grid.material.color = new THREE.Color(css("--axis")); grid.material.vertexColors = false; grid.material.needsUpdate = true;
+        northLine.material.color = new THREE.Color(css("--ink-2"));
+        north.userData.draw(css("--ink"));
+        bodies.forEach(b => b.userData.theme());
+      }
+      function size() {
+        const w = canvas.clientWidth, h = canvas.clientHeight;
+        if (!w || !h) return;
+        renderer.setSize(w, h, false);
+        camera.aspect = w / h; camera.updateProjectionMatrix();
+      }
+      function draw(qs) {
+        camera.position.set(
+          cam.dist * Math.cos(cam.el) * Math.cos(cam.az),
+          cam.dist * Math.cos(cam.el) * Math.sin(cam.az),
+          cam.dist * Math.sin(cam.el));
+        camera.lookAt(0, 0, 0);
+        bodies.forEach((b, i) => {
+          b.visible = qs[i] != null;
+          if (qs[i]) b.quaternion.copy(qs[i]);
+        });
+        renderer.render(scene, camera);
+      }
+      theme(); size();
+      return { canvas, theme, size, draw };
+    }
+
+    const V = [
+      makeView($("view-ref"), ["solid"]),
+      makeView($("view-est"), ["solid"]),
+      makeView($("view-both"), ["ghost", "solid"]),   // reference as the outline, filter as the solid board
+    ];
+
+    function at(t, slot) {
+      const F = S.F;
+      if (F.length < 2) return null;
+      const FDT = F[1][0] - F[0][0];
+      const f = Math.max(0, Math.min(F.length - 1.001, t / FDT));
+      const i = Math.floor(f), a = f - i;
+      const q0 = F[i][slot], q1 = F[i + 1][slot];
+      if (!q0 || !q1) return q0 ? toThree(q0) : null;
+      return toThree(q0).slerp(toThree(q1), a);
+    }
+
+    paint = () => {
+      if (!S.F.length) return;
+      const ref = at(S.viewT, 2), est = at(S.viewT, 1);
+      V[0].draw([ref]);
+      V[1].draw([est]);
+      V[2].draw([ref, est]);
+      const FDT = S.F[1][0] - S.F[0][0];
+      const fr = S.F[Math.min(S.F.length - 1, Math.round(S.viewT / FDT))];
+      readout.innerHTML =
+        `<span>tilt difference <span class="num">${fr[3] == null ? "–" : fr[3].toFixed(1) + "°"}</span></span>` +
+        (S.summary.has_mag ? `<span>full difference <span class="num">${fr[4] == null ? "–" : fr[4].toFixed(1) + "°"}</span></span>` : "") +
+        (fr[5]
+          ? axesOf(S.summary.has_mag).map((a, k) => `<span>${a.name} <span class="num">${signed(fr[5][k])}</span></span>`).join("")
+          : `<span>roll, pitch, yaw: near pitch ±90°, not compared</span>`);
+    };
+
+    V.forEach(v => {
+      let drag = null;
+      v.canvas.addEventListener("pointerdown", e => { drag = { x: e.clientX, y: e.clientY }; v.canvas.setPointerCapture(e.pointerId); });
+      v.canvas.addEventListener("pointermove", e => {
+        if (!drag) return;
+        cam.az -= (e.clientX - drag.x) * 0.01;
+        cam.el = Math.max(-1.2, Math.min(1.4, cam.el + (e.clientY - drag.y) * 0.01));
+        drag = { x: e.clientX, y: e.clientY };
+        paint();
+      });
+      const end = () => { drag = null; };
+      v.canvas.addEventListener("pointerup", end);
+      v.canvas.addEventListener("pointercancel", end);
+    });
+
+    new ResizeObserver(() => { V.forEach(v => v.size()); paint(); }).observe(views);
+    const retheme = () => { V.forEach(v => v.theme()); paint(); };
+    window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", retheme);
+    new MutationObserver(retheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  }
+
+  // ---------- Loading recordings ----------
+  const picker = $("recording");
+
+  function fetchJSON(path) {
+    return fetch(path).then(r => { if (!r.ok) throw new Error(`${path}: ${r.status}`); return r.json(); });
+  }
+
+  async function select(slug) {
+    if (slug === S.slug) return;
+    const entry = S.index.find(e => e.slug === slug) || S.index.find(e => e.slug === DEFAULT) || S.index[0];
+    slug = entry.slug;
+    picker.value = slug;
+    stop();
+    main.classList.add("loading");
+    try {
+      if (!cache.has(slug)) cache.set(slug, await fetchJSON(`data/${slug}.json`));
+    } catch (err) {
+      main.classList.remove("loading");
+      chart.innerHTML = `<div class="error-box">This recording's data couldn't load. Pick it again, or choose another recording.</div>`;
+      S.slug = null;
+      return;
+    }
+    const data = cache.get(slug);
+    S.slug = slug;
+    S.summary = data.summary; S.D = data.buckets; S.F = data.frames;
+    S.T_END = S.D[S.D.length - 1][0] + 0.5;
+    scrub.max = S.T_END.toFixed(1);
+    if (location.hash.slice(1) !== slug) history.replaceState(null, "", "#" + slug);
+    scales();
+    writeText();
+    render();
+    buildTable();
+    setTime(Math.min(S.T_END, S.summary.worst10[0] + 5));
+    main.classList.remove("loading");
+  }
+
+  picker.addEventListener("change", () => select(picker.value));
+  window.addEventListener("hashchange", () => select(location.hash.slice(1)));
+
+  let pending = null;
+  new ResizeObserver(() => { cancelAnimationFrame(pending); pending = requestAnimationFrame(render); }).observe(chart);
+
+  try {
+    init3D();
+  } catch (err) {
+    // No WebGL (switched off, or an old device): keep the chart and text working without the 3D views
+    paint = () => {};
+    $("views").innerHTML = `<div class="fallback">This browser couldn't start 3D graphics (WebGL), so the orientation views aren't available. The chart and table still work.</div>`;
+  }
+  fetchJSON("data/recordings.json")
+    .then(index => {
+      S.index = index;
+      picker.innerHTML = index.map(e => `<option value="${e.slug}">${e.name} · ${e.has_mag ? "9-axis" : "6-axis"}</option>`).join("");
+      return select(location.hash.slice(1) || DEFAULT);
+    })
+    .catch(() => {
+      main.classList.remove("loading");
+      $("lede").textContent = "The list of recordings couldn't load, so there is nothing to show. Reload the page to try again.";
+      chart.innerHTML = "";
+    });
+})();
+</script>
+</body>
+</html>
